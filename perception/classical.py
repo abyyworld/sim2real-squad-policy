@@ -1,0 +1,904 @@
+"""Classical (no training) detector: the same per-view detections as the keypoint network
+[(channel, u, v, score)], from colour and the known geometry, so estimator.scene_from_detections runs unchanged.
+
+    from perception.classical import detect
+    dets, gdets = detect(images, goal_images, joint_pos)   # images: view -> HxWx3 RGB float [0, 1]
+
+Why it works without training: the wrist camera's pose is exact (FK of joint_pos, fixed bracket), the fixture
+is a known cyan solid standing on the table, and a resting part's centre can only be at a few known heights.
+1. Fixture: cyan mask in the wrist view; (x, y, yaw) of the fixture model (block + tray boxes) whose projected
+   silhouette best matches the mask (grid over yaw, then Nelder-Mead on a soft overlap). Its 15 keypoints are
+   then projected through the same camera, so fixture_from_wrist recovers exactly the fitted pose.
+2. Parts: bright, unsaturated blobs on the table (not cyan, not the gripper), measured on the table plane:
+   width across the blob and its height (the footprint stretches away from the camera by h * tan(view angle)).
+   Size + height + shape pick the kit class; bolts also get head and tip (the wider end is the head).
+3. Goal views: the goal wrist view (GOAL_Q) with the start's fixture: a part in a seat is a non-cyan blob on
+   the seat's mouth; the seat names the class (bore_m16 -> bolt_m16x50, hex_m30 -> nut_m30). Detections are
+   placed on the seat axis in the goal wrist view and, through the nominal side cameras (which the estimator
+   keeps when the side views carry no fixture detections), in the side views, as targets_from_goal expects.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .fk import GOAL_Q, wrist_camera
+from .geometry import Camera, ray_plane
+from .scene import FIXTURE_LOCAL, PART_CENTRE_Z, SEATS
+from .schema import INDEX
+
+# Fixture solid (engine assets/fixture/fixture_v3.json, metres, fixture frame): block and tray boxes.
+BLOCK_BOX = ((-0.026, 0.125), (-0.115, 0.115), (0.0, 0.115))
+TRAY_BOX = ((-0.125, -0.026), (-0.115, 0.115), (0.0, 0.022))
+FIXTURE_NOMINAL = (0.594, 0.009, math.radians(-90.0))
+FIT_BIAS = (-0.0010, 0.0010)  # see fit_fixture_wrist
+
+# The open gripper in the wrist image (identical in every start and goal render: the camera rides on the
+# gripper), from the engine's segmentation; masked out of everything.
+GRIPPER_POLYS = [
+    [[256, 356], [256, 359], [341, 359], [337, 349], [330, 342], [319, 336], [301, 332], [286, 333], [270, 339],
+     [259, 349]],
+    [[434, 214], [430, 245], [473, 319], [487, 319], [490, 310], [494, 314], [476, 359], [520, 359], [526, 334],
+     [528, 332], [539, 334], [541, 336], [546, 359], [613, 359], [590, 305], [584, 298], [576, 293], [566, 290],
+     [559, 290], [556, 292], [554, 296], [536, 292], [529, 285], [515, 280], [491, 252], [483, 247], [475, 247],
+     [448, 213]],
+    [[244, 213], [232, 213], [213, 249], [202, 249], [199, 251], [186, 269], [173, 269], [163, 275], [161, 279],
+     [164, 292], [148, 297], [147, 294], [143, 291], [134, 291], [123, 296], [117, 302], [107, 359], [158, 359],
+     [158, 337], [171, 333], [175, 335], [186, 359], [242, 359], [216, 321], [220, 320], [247, 247], [247, 234]],
+]
+
+
+def _u8(img: np.ndarray) -> np.ndarray:
+    img = np.asarray(img)
+    return img if img.dtype == np.uint8 else np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def gripper_mask(shape=(360, 640), dilate: int = 4) -> np.ndarray:
+    import cv2
+
+    m = np.zeros(shape, np.uint8)
+    cv2.fillPoly(m, [np.array(p, np.int32) for p in GRIPPER_POLYS], 1)
+    if dilate:
+        m = cv2.dilate(m, np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8))
+    return m.astype(bool)
+
+
+def cyan_mask(rgb: np.ndarray) -> np.ndarray:
+    """The fixture's cyan: hue 80..108 (OpenCV 0..180), clearly saturated, not dark."""
+    import cv2
+
+    hsv = cv2.cvtColor(_u8(rgb), cv2.COLOR_RGB2HSV)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    return (h >= 78) & (h <= 108) & (s >= 70) & (v >= 50)
+
+
+# ------------------------------------------------------------------ fixture
+
+
+def _box_corners(box) -> np.ndarray:
+    (x0, x1), (y0, y1), (z0, z1) = box
+    return np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)])
+
+
+_CORNERS = [_box_corners(BLOCK_BOX), _box_corners(TRAY_BOX)]
+
+
+def _to_world(local: np.ndarray, x: float, y: float, yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.stack([x + c * local[:, 0] - s * local[:, 1], y + s * local[:, 0] + c * local[:, 1], local[:, 2]], 1)
+
+
+def render_fixture(cam: Camera, pose, shape, origin=(0, 0)) -> np.ndarray:
+    """Anti-aliased silhouette (float 0..1) of the fixture at pose (x, y, yaw), in an image crop at origin."""
+    import cv2
+
+    out = np.zeros(shape, np.uint8)
+    for corners in _CORNERS:
+        pc = cam.to_cam(_to_world(corners, *pose))
+        if np.any(-pc[:, 2] < 0.02):
+            continue
+        uv, _ = cam.project(_to_world(corners, *pose))
+        uv = uv - np.asarray(origin, float)
+        hull = cv2.convexHull(np.round(uv * 8).astype(np.int32))
+        cv2.fillPoly(out, [hull], 255, lineType=cv2.LINE_AA, shift=3)
+    return out.astype(np.float32) / 255.0
+
+
+def fit_fixture_wrist(rgb: np.ndarray, cam: Camera, init=FIXTURE_NOMINAL, exclude: np.ndarray | None = None,
+                      min_pixels: int = 1500) -> dict | None:
+    """Fixture (x, y, yaw) whose silhouette through `cam` best matches the cyan mask. None if too little cyan."""
+    import cv2
+    from scipy.optimize import minimize
+
+    mask = cyan_mask(rgb)
+    if exclude is not None:
+        mask &= ~exclude
+    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if n < 2:
+        return None
+    # The fixture: the largest cyan region plus any sizeable piece (the gripper can split it).
+    big = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+    keep = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= max(200, 0.05 * stats[big, cv2.CC_STAT_AREA])]
+    mask = np.isin(lab, keep)
+    if mask.sum() < min_pixels:
+        return None
+    ys, xs = np.nonzero(mask)
+    pad = 60
+    x0, y0 = max(0, xs.min() - pad), max(0, ys.min() - pad)
+    x1, y1 = min(mask.shape[1], xs.max() + pad), min(mask.shape[0], ys.max() + pad)
+    target = cv2.GaussianBlur(mask[y0:y1, x0:x1].astype(np.float32), (0, 0), 1.5)
+    weight = np.ones_like(target) if exclude is None else (~exclude[y0:y1, x0:x1]).astype(np.float32)
+    shape, origin = target.shape, (x0, y0)
+
+    def cost(p):
+        r = cv2.GaussianBlur(render_fixture(cam, p, shape, origin), (0, 0), 1.5)
+        return float(np.sum(np.abs(r - target) * weight))
+
+    # Start: put the fixture's middle (at half its height) under the mask's centroid, try every yaw.
+    centre = ray_plane(cam, np.array([xs.mean(), ys.mean()]), 0.05)
+    best = None
+    for yaw in np.radians(np.arange(-180, 180, 10)) + init[2]:
+        p = np.array([centre[0], centre[1], yaw])
+        for _ in range(2):  # move so the rendered silhouette's centroid matches the mask's
+            r = render_fixture(cam, p, shape, origin)
+            if r.sum() < 10:
+                break
+            ry, rx = np.nonzero(r > 0.5)
+            a = ray_plane(cam, np.array([rx.mean() + x0, ry.mean() + y0]), 0.05)
+            p[:2] += centre[:2] - a[:2]
+        cst = cost(p)
+        if best is None or cst < best[0]:
+            best = (cst, p.copy())
+    sol = minimize(cost, best[1], method="Nelder-Mead",
+                   options={"initial_simplex": best[1] + np.array([[0, 0, 0], [0.01, 0, 0], [0, 0.01, 0], [0, 0, 0.05]]),
+                            "xatol": 1e-4, "fatol": 0.5, "maxiter": 400})
+    x, y, yaw = sol.x
+    # Silhouette-fit bias, fixture frame (chamfers / lettering the box model lacks): -1.0, +1.0 mm, from
+    # 150 new-engine training renders (seeds 800-829), std 0.7 / 1.0 mm.
+    c, s = math.cos(yaw), math.sin(yaw)
+    x, y = x - (c * FIT_BIAS[0] - s * FIT_BIAS[1]), y - (s * FIT_BIAS[0] + c * FIT_BIAS[1])
+    return {"pos": [float(x), float(y), 0.0], "yaw": float((yaw + math.pi) % (2 * math.pi) - math.pi),
+            "cost": float(sol.fun), "pixels": int(mask.sum())}
+
+
+def fixture_detections(fx: dict, cam: Camera) -> list[tuple]:
+    """The fitted fixture's 15 keypoints projected through `cam` (score 1)."""
+    names = list(FIXTURE_LOCAL)
+    w = _to_world(np.array([FIXTURE_LOCAL[n] for n in names]), fx["pos"][0], fx["pos"][1], fx["yaw"])
+    uv, _ = cam.project(w)
+    return [(INDEX[("fixture", n)], float(u), float(v), 1.0) for n, (u, v) in zip(names, uv)]
+
+
+def _rotvec(r) -> np.ndarray:
+    import cv2
+
+    return cv2.Rodrigues(np.asarray(r, np.float64).reshape(3, 1))[0]
+
+
+def calibrate_side(rgb: np.ndarray, prior: Camera, fx: dict, min_pixels: int = 800) -> tuple[Camera, float] | None:
+    """A side camera's pose from its view of the fixture, whose pose the wrist camera gave: the camera
+    (3 position + 3 rotation offsets from `prior`) whose rendered fixture silhouette best matches the cyan
+    mask. Returns (camera, cost per mask pixel) or None when the fixture isn't clearly in view."""
+    import cv2
+    from scipy.optimize import minimize
+
+    pose = (fx["pos"][0], fx["pos"][1], fx["yaw"])
+    h, w = rgb.shape[:2]
+    prior_sil = render_fixture(prior, pose, (h, w)) > 0.5
+    if prior_sil.sum() < 100:
+        return None
+    near = cv2.dilate(prior_sil.astype(np.uint8), np.ones((81, 81), np.uint8)).astype(bool)
+    mask = cv2.morphologyEx((cyan_mask(rgb) & near).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if n < 2:
+        return None
+    big = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+    keep = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= max(150, 0.05 * stats[big, cv2.CC_STAT_AREA])]
+    mask = np.isin(lab, keep)
+    if mask.sum() < min_pixels:
+        return None
+    ys, xs = np.nonzero(mask | prior_sil)
+    pad = 50
+    x0, y0 = max(0, xs.min() - pad), max(0, ys.min() - pad)
+    x1, y1 = min(w, xs.max() + pad), min(h, ys.max() + pad)
+    target = cv2.GaussianBlur(mask[y0:y1, x0:x1].astype(np.float32), (0, 0), 1.5)
+    shape, origin = target.shape, (x0, y0)
+
+    def cam_of(p):
+        return Camera(prior.pos + p[:3], _rotvec(p[3:]) @ prior.R, prior.fovy, prior.width, prior.height)
+
+    def cost(p):
+        r = cv2.GaussianBlur(render_fixture(cam_of(p), pose, shape, origin), (0, 0), 1.5)
+        return float(np.sum(np.abs(r - target)))
+
+    step = np.diag([0.01, 0.01, 0.01, 0.015, 0.015, 0.015])
+    best = None
+    for start in (np.zeros(6),):
+        x = start
+        for _ in range(3):  # restarts shake Nelder-Mead out of flat spots
+            sol = minimize(cost, x, method="Nelder-Mead",
+                           options={"initial_simplex": np.vstack([x, x + step]), "xatol": 1e-5, "fatol": 0.2,
+                                    "maxiter": 1500})
+            x = sol.x
+        if best is None or sol.fun < best[0]:
+            best = (sol.fun, x)
+    return cam_of(best[1]), best[0] / max(1.0, float(mask.sum()))
+
+
+# ------------------------------------------------------------------ parts
+
+# cell.json table: centre (0.621, 0.0361), yaw 90 deg, size 2.5473 x 1.0639 -> world x and y ranges.
+TABLE_X = (0.621 - 1.0639 / 2, 0.621 + 1.0639 / 2)
+TABLE_Y = (0.0361 - 2.5473 / 2, 0.0361 + 2.5473 / 2)
+
+
+def rays_to_plane(cam: Camera, u: np.ndarray, v: np.ndarray, z: float) -> np.ndarray:
+    """Vectorised ray_plane: pixels (N,) -> world points (N, 3) on the plane at height z."""
+    d = np.stack([(u - cam.width / 2) / cam.f, -(v - cam.height / 2) / cam.f, -np.ones_like(u)], 1) @ cam.R.T
+    t = (z - cam.pos[2]) / d[:, 2]
+    return cam.pos + t[:, None] * d
+
+
+_GRID: dict = {}
+
+
+def table_mask(cam: Camera, shape=(360, 640), margin: float = 0.01) -> np.ndarray:
+    """Pixels whose ray meets the table top (z = 0) inside the table, looking down."""
+    h, w = shape
+    vv, uu = np.mgrid[0:h, 0:w]
+    d = np.stack([(uu - w / 2) / cam.f, -(vv - h / 2) / cam.f, -np.ones_like(uu, float)], -1) @ cam.R.T
+    t = -cam.pos[2] / np.where(d[..., 2] < -1e-6, d[..., 2], -1e-6)
+    x, y = cam.pos[0] + t * d[..., 0], cam.pos[1] + t * d[..., 1]
+    return ((d[..., 2] < -1e-3) & (x > TABLE_X[0] + margin) & (x < TABLE_X[1] - margin)
+            & (y > TABLE_Y[0] + margin) & (y < TABLE_Y[1] - margin))
+
+
+def robot_mask(cam: Camera, joint_pos, shape=(360, 640), radius: float = 0.085) -> np.ndarray:
+    """The arm in a side view: thick segments between its joint origins (FK, exact), pedestal included."""
+    import cv2
+
+    from .fk import robot_keypoints
+
+    kp = robot_keypoints(joint_pos)
+    chain = ["shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link", "wrist_2_link", "wrist_3_link",
+             "gripperframe"]
+    pts = [np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.187])] + [np.asarray(kp[k], float) for k in chain if k in kp]
+    pts += [np.asarray(kp[k], float) for k in ("left_pad", "right_pad", "gripper/left_pad", "gripper/right_pad") if k in kp]
+    m = np.zeros(shape, np.uint8)
+    for a, b in zip(pts[:-1], pts[1:]):
+        for t in np.linspace(0, 1, 8):
+            p = a + t * (b - a)
+            uv, _ = cam.project(p[None])
+            depth = -cam.to_cam(p[None])[0, 2]
+            if depth > 0.05:
+                cv2.circle(m, (int(round(uv[0, 0])), int(round(uv[0, 1]))), int(radius * cam.f / depth), 1, -1)
+    return m.astype(bool)
+
+
+def part_mask(rgb: np.ndarray, cam: Camera, exclude: np.ndarray | None = None, thresh: float = 25.0,
+              smax: float = 70.0, use_cyan: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Part pixels: unsaturated pixels brighter than the local table (median of a 41 px window) by
+    `thresh` (parts are light grey PLA, the table dark). On the table, not cyan (dilated: the fixture's bright edges), not the gripper.
+    Returns (mask, contrast, saturation, blocked) where blocked = what may hide a part (gripper, fixture, border)."""
+    import cv2
+
+    hsv = cv2.cvtColor(_u8(rgb), cv2.COLOR_RGB2HSV)
+    v = hsv[..., 2].astype(np.float32)
+    sat = hsv[..., 1].astype(np.float32)
+    h, w = v.shape
+    bg = cv2.resize(cv2.medianBlur(cv2.resize(hsv[..., 2], (w // 2, h // 2)), 21), (w, h)).astype(np.float32)
+    dv = v - bg
+    cy = cv2.dilate(cyan_mask(rgb).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+    blocked = ~table_mask(cam, (h, w))
+    if use_cyan:
+        blocked |= cy
+    if exclude is not None:
+        blocked |= exclude
+    m = (dv > thresh) & (sat < smax) & ~blocked
+    return m, dv, sat, blocked
+
+
+def blobs(mask: np.ndarray, contrast: np.ndarray, sat: np.ndarray, blocked: np.ndarray | None = None,
+          min_area: int = 12) -> list[dict]:
+    """Connected part blobs (pieces within 2 px joined), each as a filled boolean mask's pixel coords (v, u)."""
+    import cv2
+
+    joined = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8))
+    n, lab = cv2.connectedComponents(joined)
+    near_block = None if blocked is None else cv2.dilate(blocked.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    out = []
+    for i in range(1, n):
+        comp = (lab == i) & mask
+        if comp.sum() < min_area:
+            continue
+        ys, xs = np.nonzero(comp)
+        y0, x0 = ys.min(), xs.min()
+        crop = np.zeros((ys.max() - y0 + 3, xs.max() - x0 + 3), np.uint8)
+        crop[ys - y0 + 1, xs - x0 + 1] = 1
+        crop = cv2.morphologyEx(crop, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        cs, _ = cv2.findContours(crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        filled = np.zeros_like(crop)
+        cv2.drawContours(filled, cs, -1, 1, -1)
+        perim = float(sum(cv2.arcLength(c, True) for c in cs))
+        fy, fx = np.nonzero(filled)
+        fy, fx = fy + y0 - 1, fx + x0 - 1
+        inside = (fy >= 0) & (fy < mask.shape[0]) & (fx >= 0) & (fx < mask.shape[1])
+        fy, fx = fy[inside], fx[inside]
+        c = contrast[ys, xs]
+        out.append({"pix": np.stack([fy, fx], 1), "area": int(comp.sum()), "filled": max(int(len(fy)), 1), "dv": float(c.mean()), "dv_max": float(np.percentile(c, 90)),
+                    "bright": float(np.mean(c > 60)), "perim": perim, "tex": float(np.std(c) / max(1.0, c.mean())),
+                    "sat": float(sat[ys, xs].mean()),
+                    "touch": bool(near_block is not None and near_block[ys, xs].any())
+                    or bool(xs.min() <= 1 or ys.min() <= 1 or xs.max() >= mask.shape[1] - 2 or ys.max() >= mask.shape[0] - 2)})
+    return out
+
+
+def blob_features(b: dict, cam: Camera) -> dict:
+    """Blob size on the table plane (mm): length and width along its principal axes, the hole fraction,
+    and in the image: centroid and the two ends of the major axis (bolt head / tip candidates)."""
+    pix = b["pix"].astype(float)
+    u, v = pix[:, 1] + 0.5, pix[:, 0] + 0.5
+    w = rays_to_plane(cam, u, v, 0.0)[:, :2]
+    c = w.mean(0)
+    uc, vc = float(u.mean()), float(v.mean())
+    ends = rays_to_plane(cam, np.array([uc, uc + 1.0]), np.array([vc, vc]), 0.0)
+    px = float(np.linalg.norm(ends[1, :2] - ends[0, :2]))  # one pixel on the table here: added to the extents
+    ev, evec = np.linalg.eigh(np.cov((w - c).T))
+    major = evec[:, 1]
+    q, qm = (w - c) @ major, (w - c) @ np.array([-major[1], major[0]])
+    # Image-space ends of the major axis, and how wide the blob is near each (the head is the wider end).
+    iev, ievec = np.linalg.eigh(np.cov(np.stack([u - uc, v - vc])))
+    ax = ievec[:, 1]
+    t, n = (u - uc) * ax[0] + (v - vc) * ax[1], -(u - uc) * ax[1] + (v - vc) * ax[0]
+    lo, hi = np.percentile(t, 2), np.percentile(t, 98)
+    span = max(hi - lo, 1e-6)
+    wa = np.ptp(n[t < lo + 0.3 * span]) if np.any(t < lo + 0.3 * span) else 0.0
+    wb = np.ptp(n[t > hi - 0.3 * span]) if np.any(t > hi - 0.3 * span) else 0.0
+    ea, eb = (uc + lo * ax[0], vc + lo * ax[1]), (uc + hi * ax[0], vc + hi * ax[1])
+    head, tip = (ea, eb) if wa >= wb else (eb, ea)
+    length, width = np.ptp(q) + px, np.ptp(qm) + px
+    hole_px = max(b["filled"] - b["area"], 0)
+    perim = b.get("perim", 0.0)
+    return {"len": length * 1000, "wid": width * 1000, "hole": 1.0 - b["area"] / b["filled"],
+            "fill": b["area"] * px * px / max(length * width, 1e-9),
+            "dia": math.sqrt(4 * b["filled"] / math.pi) * px * 1000, "hole_dia": math.sqrt(4 * hole_px / math.pi) * px * 1000,
+            "circ": 4 * math.pi * b["filled"] / max(perim * perim, 1e-6), "bright": b.get("bright", 0.0), "tex": b.get("tex", 0.0),
+            "uv": (uc, vc), "head_uv": head, "tip_uv": tip, "head_conf": float(abs(wa - wb) / max(wa + wb, 1e-6)), "dv": b["dv"], "dv_max": b["dv_max"], "sat": b["sat"],
+            "touch": b["touch"], "area": b["area"]}
+
+
+def is_part(f: dict) -> bool:
+    """Real parts are strongly brighter than the table and grey; table specks and glare patches are not.
+    Warm light or cream-coloured parts (eval profile; the real cell's light is warm too) push a part's
+    saturation up to ~50: accepted when it is clearly bright."""
+    return (f["dv_max"] > 70 and f["sat"] < 25) or (f["dv_max"] > 100 and f["sat"] < 55)
+
+
+# (class, pose): (median, spread) of (length mm, width mm, hole fraction) of the blob on the table plane
+# (z = 0) in the start wrist view. Fitted on labelled engine renders (perception/classical.py docstring;
+# blobs not touching the gripper or fixture); spreads floored at 8 mm / 8 mm / 0.08. n < 4 entries
+# (marked) are from fewer samples or scaled from the neighbouring size.
+PART_MODEL = {  # wrist view, new engine (pack a4979fc); seeds 800-829, 10 tasks, public + eval profiles
+
+    ("bolt_m16x50", "lying"): ((66.3, 31.0, 0.18), (6.0, 6.0, 0.06)),  # n=192
+    ("bolt_m24x70", "leaning"): ((54.5, 47.2, 0.05), (6.0, 6.0, 0.06)),  # n=22
+    ("bolt_m24x70", "lying"): ((93.5, 47.1, 0.22), (6.0, 6.0, 0.08)),  # n=193
+    ("bolt_m30x100", "leaning"): ((75.1, 57.4, 0.04), (6.0, 6.0, 0.06)),  # n=8
+    ("bolt_m30x100", "lying"): ((130.7, 58.8, 0.20), (6.0, 6.0, 0.10)),  # n=58
+    ("bolt_m30x100", "standing"): ((130.3, 53.8, 0.07), (6.0, 6.0, 0.06)),  # n=8
+    ("nut_m12", "flat"): ((27.4, 22.6, 0.28), (6.0, 6.0, 0.06)),  # n=43
+    ("nut_m16", "flat"): ((36.6, 28.0, 0.24), (8.3, 6.0, 0.08)),  # n=62
+    ("nut_m20", "flat"): ((50.0, 35.8, 0.23), (7.0, 6.0, 0.07)),  # n=48
+    ("nut_m24", "flat"): ((49.2, 43.7, 0.22), (8.6, 6.0, 0.06)),  # n=15
+    ("washer_m12", "flat"): ((29.9, 29.3, 0.37), (6.0, 6.0, 0.06)),  # n=87
+    ("washer_m16", "flat"): ((36.1, 34.6, 0.37), (6.0, 6.0, 0.06)),  # n=91
+    ("washer_m20", "flat"): ((42.8, 41.5, 0.36), (6.0, 6.0, 0.06)),  # n=65
+    ("washer_m33", "flat"): ((65.4, 63.0, 0.34), (6.0, 6.0, 0.06)),  # n=22
+    # not seen in the new wrist training renders: from the old-engine wrist view (same table-plane units)
+    ("nut_m24", "on_edge"): ((55.8, 42.3, 0.18), (8.8, 8.0, 0.08)),
+    ("nut_m30", "flat"): ((61.8, 56.9, 0.17), (11.4, 8.0, 0.08)),
+    ("nut_m30", "on_edge"): ((65.8, 55.1, 0.15), (8.0, 9.5, 0.08)),
+    ("nut_m36", "flat"): ((68.9, 68.6, 0.16), (8.0, 8.0, 0.08)),
+    ("nut_m36", "on_edge"): ((83.2, 64.3, 0.13), (8.0, 12.4, 0.08)),
+    ("bolt_m16x50", "leaning"): ((42.1, 31.2, 0.10), (8.0, 8.0, 0.08)),
+}
+# right view (calibrated camera), same renders
+PART_MODEL_RIGHT = {
+    ("bolt_m16x50", "lying"): ((85.0, 33.3, 0.08), (14.3, 6.0, 0.06)),  # n=194
+    ("bolt_m24x70", "lying"): ((114.5, 48.0, 0.06), (14.3, 6.5, 0.06)),  # n=208
+    ("bolt_m30x100", "lying"): ((152.5, 61.7, 0.06), (6.7, 7.9, 0.06)),  # n=70
+    ("bolt_m30x100", "standing"): ((188.9, 53.6, 0.07), (10.7, 6.0, 0.06)),  # n=8
+    ("nut_m12", "flat"): ((39.0, 23.3, 0.15), (6.1, 6.0, 0.06)),  # n=55
+    ("nut_m16", "flat"): ((53.0, 29.3, 0.12), (7.6, 6.0, 0.06)),  # n=65
+    ("nut_m20", "flat"): ((66.7, 36.6, 0.13), (11.1, 6.0, 0.06)),  # n=53
+    ("nut_m24", "flat"): ((66.1, 44.8, 0.12), (12.6, 6.0, 0.06)),  # n=53
+    ("nut_m24", "on_edge"): ((67.0, 48.3, 0.07), (6.0, 6.0, 0.06)),  # n=19
+    ("nut_m30", "flat"): ((77.6, 57.7, 0.13), (6.0, 6.0, 0.06)),  # n=68
+    ("nut_m30", "on_edge"): ((79.6, 59.5, 0.08), (9.6, 6.0, 0.06)),  # n=35
+    ("nut_m36", "flat"): ((92.0, 67.4, 0.15), (6.4, 6.0, 0.06)),  # n=64
+    ("nut_m36", "on_edge"): ((95.2, 72.1, 0.18), (12.9, 6.0, 0.06)),  # n=36
+    ("washer_m12", "flat"): ((35.7, 28.9, 0.31), (6.0, 6.0, 0.06)),  # n=103
+    ("washer_m16", "flat"): ((43.8, 35.3, 0.31), (6.0, 6.0, 0.06)),  # n=100
+    ("washer_m20", "flat"): ((47.5, 41.5, 0.32), (6.0, 6.0, 0.06)),  # n=67
+    ("washer_m33", "flat"): ((73.4, 65.2, 0.30), (6.0, 6.0, 0.06)),  # n=26
+}
+
+
+PART_MODELS = {"wrist": PART_MODEL, "right": PART_MODEL_RIGHT}
+_ALL_CLASSES = sorted({c for c, _ in PART_MODEL})
+
+
+def _load_cov_model() -> dict:
+    """perception/classical_model.py: per view, per (class, pose): median, spread and correlation of the
+    features (table-plane length, width, hole fraction, equivalent diameter, hole diameter; mm), fitted on
+    new-engine renders (seeds 800-829). {} if absent."""
+    try:
+        from .classical_model import FEATURES, MODELS
+    except ImportError:
+        return {}
+    out = {"features": FEATURES, "models": {}}
+    for view, models in MODELS.items():
+        out["models"][view] = {}
+        for key, (m, sd, corr, _) in models.items():
+            c = 0.7 * np.asarray(corr) + 0.3 * np.eye(len(m))  # same shrinkage as the fit
+            out["models"][view][tuple(key.split("|"))] = (np.asarray(m), np.asarray(sd), np.linalg.inv(c),
+                                                          float(np.linalg.slogdet(c)[1]))
+    return out
+
+
+COV_MODEL = _load_cov_model()
+
+
+def class_loglik(f: dict, view: str = "wrist") -> dict[str, float]:
+    """Log-likelihood of each kit class (best pose) for one blob seen in `view`. Classes the view's model
+    lacks (never seen there in the fitting renders) get the best modelled value minus 3: no evidence either
+    way, the other view decides."""
+    out: dict[str, float] = {}
+    models = COV_MODEL.get("models", {}).get(view)
+    if models:
+        x = np.array([f[k] for k in COV_MODEL["features"]], float)
+        for (cls, _), (m, sd, ci, logdet) in models.items():
+            z = (x - m) / sd
+            out[cls] = max(out.get(cls, -np.inf), float(-0.5 * z @ ci @ z - np.sum(np.log(sd)) - 0.5 * logdet))
+    else:
+        x = np.array([f["len"], f["wid"], f["hole"]])
+        for (cls, _), (m, sd) in PART_MODELS.get(view, PART_MODEL).items():
+            m, sd = np.asarray(m), np.asarray(sd)
+            out[cls] = max(out.get(cls, -np.inf), float(-0.5 * np.sum(((x - m) / sd) ** 2) - np.sum(np.log(sd))))
+    floor = (max(out.values()) - 3.0) if out else 0.0
+    for cls in _ALL_CLASSES:
+        out.setdefault(cls, floor)
+    return out
+
+
+def _softmax_score(ll: dict[str, float], cls: str) -> float:
+    vals = np.array(list(ll.values()))
+    return float(np.exp(ll[cls] - vals.max()) / np.exp(vals - vals.max()).sum())
+
+
+def start_parts(rgb: np.ndarray, cam: Camera, exclude: np.ndarray | None = None, view: str = "wrist") -> list[dict]:
+    """Part blobs in a start view with features, class log-likelihoods and table position (z = 1 cm)."""
+    m, dv, sat, blocked = part_mask(rgb, cam, exclude)
+    out = []
+    for b in blobs(m, dv, sat, blocked):
+        f = blob_features(b, cam)
+        if is_part(f):
+            f["ll"] = class_loglik(f, view)
+            f["xy"] = ray_plane(cam, np.array(f["uv"]), 0.01)[:2]
+            out.append(f)
+    return out
+
+
+def _ray_gap(cam_a: Camera, uv_a, cam_b: Camera, uv_b) -> tuple[float, np.ndarray]:
+    """Closest distance between two pixel rays and the midpoint of their closest approach."""
+    oa, da = cam_a.ray(np.asarray(uv_a, float))
+    ob, db = cam_b.ray(np.asarray(uv_b, float))
+    w = oa - ob
+    a, b, c, d, e = da @ da, da @ db, db @ db, da @ w, db @ w
+    den = a * c - b * b
+    if abs(den) < 1e-12:
+        return float("inf"), oa
+    t, u = (b * e - c * d) / den, (a * e - b * d) / den
+    pa, pb = oa + t * da, ob + u * db
+    return float(np.linalg.norm(pa - pb)), (pa + pb) / 2
+
+
+def fuse_parts(views: dict[str, list[dict]], cams: dict[str, Camera], max_gap: float = 0.02,
+               max_dist: float = 0.04) -> list[dict]:
+    """One entry per physical part: blobs of different views are the same part when their centroid rays
+    pass within `max_gap` of each other at a plausible height (a standing bolt's centroid is 6 cm up, so
+    table positions at a fixed height would disagree), or, failing that, their table positions agree
+    within `max_dist`. Greedy, best first; class log-likelihoods add up."""
+    fused: list[dict] = []
+    for view, parts in views.items():
+        pairs = []
+        for i, p in enumerate(parts):
+            for j, q in enumerate(fused):
+                if view in q["views"]:
+                    continue
+                v0, f0 = next(iter(q["views"].items()))
+                gap, mid = _ray_gap(cams[v0], f0["uv"], cams[view], p["uv"])
+                if gap < max_gap and -0.02 < mid[2] < 0.16:
+                    pairs.append((gap, i, j, mid))
+                elif float(np.linalg.norm(p["xy"] - q["xy"])) < max_dist:
+                    pairs.append((max_gap + float(np.linalg.norm(p["xy"] - q["xy"])), i, j, None))
+        used_p, used_q = set(), set()
+        for _, i, j, mid in sorted(pairs, key=lambda t: t[0]):
+            if i in used_p or j in used_q:
+                continue
+            used_p.add(i)
+            used_q.add(j)
+            q = fused[j]
+            q["views"][view] = parts[i]
+            q["ll"] = {c: q["ll"][c] + parts[i]["ll"][c] for c in q["ll"]}
+            if mid is not None:
+                q["xyz"], q["xy"] = mid, mid[:2]
+        for i, p in enumerate(parts):
+            if i not in used_p:
+                fused.append({"views": {view: p}, "ll": dict(p["ll"]), "xy": p["xy"]})
+    # Nothing rests on the robot's pedestal (cell.json disc: centre (0.054, -0.021), r 0.405 m).
+    return [q for q in fused if np.hypot(q["xy"][0] - 0.0537, q["xy"][1] + 0.0214) > 0.42]
+
+
+def assign_classes(parts: list[dict], required: list[str]) -> list[str]:
+    """Each blob's class: the classes the goal needs go to their most likely blobs (one blob per needed
+    instance, Hungarian on log-likelihood), every other blob takes its most likely class."""
+    labels = [max(p["ll"], key=p["ll"].get) for p in parts]
+    if required and parts:
+        from scipy.optimize import linear_sum_assignment
+
+        cost = np.array([[-p["ll"][c] for c in required] for p in parts])
+        rows, cols = linear_sum_assignment(cost)
+        for r, c in zip(rows, cols):
+            labels[r] = required[c]
+    return labels
+
+
+def part_detections(parts: list[dict], labels: list[str], cams: dict[str, Camera]) -> dict[str, list[tuple]]:
+    """Network-style detections for fused parts. estimator.parts_from_wrist makes one part per WRIST centre
+    detection, so a part only the side view saw gets a virtual wrist detection: its side-view ray at the
+    class's lowest resting height, projected into the wrist camera (it may fall outside the image; the
+    estimator only intersects its ray with the table planes). Side detections let it pick the pose."""
+    out: dict[str, list[tuple]] = {v: [] for v in cams}
+    for p, cls in zip(parts, labels):
+        score = 0.5 + 0.5 * _softmax_score(p["ll"], cls)
+        names = ("centre", "head", "tip") if cls.startswith("bolt") else ("centre",)
+        keys = {"centre": "uv", "head": "head_uv", "tip": "tip_uv"}
+        for view, f in p["views"].items():
+            for n in names:
+                out.setdefault(view, []).append((INDEX[(cls, n)], float(f[keys[n]][0]), float(f[keys[n]][1]), score))
+        if "wrist" not in p["views"]:
+            view, f = next(iter(p["views"].items()))
+            z = min(PART_CENTRE_Z.get(cls, {"": 0.01}).values())
+            wc = cams["wrist"]
+            for n in names:
+                w = ray_plane(cams[view], np.array(f[keys[n]], float), z)
+                if -wc.to_cam(w[None])[0, 2] <= 0.02:
+                    break
+                uv, _ = wc.project(w[None])
+                out["wrist"].append((INDEX[(cls, n)], float(uv[0, 0]), float(uv[0, 1]), score))
+    return out
+
+
+# Bolt shapes at rest (labels of new-engine renders): head and tip keypoint heights (m) per pose (the head
+# always rests on the table: leaning bolts prop their tip up, standing ones stand on the head), the head->tip
+# keypoint distance, the centre's fraction along it, and the head height (the blob's head end is the outer
+# face, the keypoint is mid-head).
+BOLT_SHAPE = {
+    "bolt_m16x50": {"lying": (0.0122, 0.0078), "leaning": (0.0106, 0.0567)},
+    "bolt_m24x70": {"lying": (0.0185, 0.0119), "leaning": (0.0162, 0.0802)},
+    "bolt_m30x100": {"lying": (0.0236, 0.0149), "leaning": (0.0197, 0.1136), "standing": (0.0093, 0.1186)},
+}
+BOLT_LEN = {"bolt_m16x50": 0.0550, "bolt_m24x70": 0.0775, "bolt_m30x100": 0.1093}
+BOLT_HEAD_H = {"bolt_m16x50": 0.010, "bolt_m24x70": 0.015, "bolt_m30x100": 0.0187}
+BOLT_CENTRE_FRAC = 0.455
+
+
+def bolt_pose_3d(part: dict, cls: str, cams: dict[str, Camera]) -> dict | None:
+    """Pose (lying / leaning / standing), head, tip and centre of one bolt from its blob ends in every view
+    that saw it: for each pose the class can rest in, the ends' rays meet that pose's head and tip heights;
+    keep the pose whose ends agree across views and whose head-tip length matches the bolt's (one view:
+    the length alone). Which blob end is the head may flip per view (the wider end is only a hint)."""
+    shapes = BOLT_SHAPE.get(cls)
+    views = [(v, f) for v, f in part["views"].items() if v in cams]
+    if not shapes or not views:
+        return None
+    L = BOLT_LEN[cls]
+    best = None
+    for pose, (zh, zt) in shapes.items():
+        horiz = math.sqrt(max(L * L - (zt - zh) ** 2, 0.0))
+        per_view = []
+        for v, f in views:
+            opts = []
+            for swap in (False, True):
+                hu, tu = (f["tip_uv"], f["head_uv"]) if swap else (f["head_uv"], f["tip_uv"])
+                h = ray_plane(cams[v], np.array(hu, float), zh)
+                t = ray_plane(cams[v], np.array(tu, float), zt)
+                d = t[:2] - h[:2]
+                n = float(np.linalg.norm(d))
+                if n > 1e-6:  # the blob's head end is the head's outer face: move to mid-head
+                    h = h + np.r_[d / n * BOLT_HEAD_H[cls] / 2, 0.0]
+                # swapping against the view's own wider-end cue costs more the clearer the cue is
+                conf = f.get("head_conf", 0.1) * (0.3 if f.get("touch") else 1.0)
+                opts.append((h, t, 0.002 + 0.05 * conf if swap else 0.0))
+            per_view.append(opts)
+        combos = [[o] for o in per_view[0]]
+        for opts in per_view[1:]:
+            combos = [c + [o] for c in combos for o in opts]
+        for combo in combos:
+            hs, ts = np.array([o[0] for o in combo]), np.array([o[1] for o in combo])
+            h, t = hs.mean(0), ts.mean(0)
+            spread = float(np.mean(np.linalg.norm(hs[:, :2] - h[:2], axis=1) + np.linalg.norm(ts[:, :2] - t[:2], axis=1)))
+            length_err = abs(float(np.linalg.norm(t[:2] - h[:2])) - horiz)
+            cost = 2.0 * spread + length_err + sum(o[2] for o in combo)
+            if best is None or cost < best[0]:
+                best = (cost, pose, h, t)
+    _, pose, h, t = best
+    d = t[:2] - h[:2]
+    horiz = math.sqrt(max(L * L - (shapes[pose][1] - shapes[pose][0]) ** 2, 0.0))
+    if np.linalg.norm(d) > 1e-6:  # keep the measured direction, the known length
+        t = np.r_[h[:2] + d / np.linalg.norm(d) * horiz, t[2]]
+    c = h + BOLT_CENTRE_FRAC * (t - h)
+    return {"kit_id": cls, "state": pose, "head": h, "tip": t, "centre": c, "cost": best[0]}
+
+
+def refine_scene(scene, info: dict, max_dist: float = 0.05):
+    """Write the bolts' 3D poses (detect()'s info["bolts3d"]) into the estimator's parts of the same class
+    nearest them: centre, axis (tip -> head), state and keypoints. The estimator alone puts every keypoint
+    on one height plane, so it can't represent a leaning or standing bolt."""
+    for b in info.get("bolts3d", []):
+        cands = [p for p in scene.parts if p.kit_id == b["kit_id"]]
+        if not cands:
+            continue
+        p = min(cands, key=lambda p: float(np.linalg.norm(np.subtract(p.pos[:2], b["centre"][:2]))))
+        if float(np.linalg.norm(np.subtract(p.pos[:2], b["centre"][:2]))) > max_dist:
+            continue
+        axis = b["head"] - b["tip"]
+        if b["state"] == "leaning":  # the blob centroid is a poor centre for a tilted bolt; ends fit better
+            centre = b["centre"]
+        else:  # lying / standing: the estimator's centre (blob centroid at the pose height) is more precise
+            centre = np.array(p.pos, float)
+            centre[2] = min(PART_CENTRE_Z[b["kit_id"]].get(b["state"], centre[2]), 1.0)
+        shift = centre - b["centre"]
+        b = dict(b, head=b["head"] + shift, tip=b["tip"] + shift, centre=centre)
+        p.pos = [float(x) for x in b["centre"]]
+        p.axis = [float(x) for x in axis / max(float(np.linalg.norm(axis)), 1e-9)]
+        p.state = b["state"]
+        p.keypoints = {**p.keypoints, "head": [float(x) for x in b["head"]], "tip": [float(x) for x in b["tip"]],
+                       "centre": [float(x) for x in b["centre"]]}
+    return scene
+
+
+# ------------------------------------------------------------------ goal views
+
+SEAT_CLASS = {"bore_m16": "bolt_m16x50", "bore_m24": "bolt_m24x70", "bore_m30": "bolt_m30x100",
+              "hex_m24": "nut_m24", "hex_m30": "nut_m30", "hex_m36": "nut_m36"}
+# What shows on a full seat's mouth: a bolt head (across corners) or a nut (across flats), radius in m.
+SEAT_RADIUS = {"bore_m16": 0.0138, "bore_m24": 0.0208, "bore_m30": 0.0265,
+               "hex_m24": 0.018, "hex_m30": 0.023, "hex_m36": 0.027}
+TRAY_LOCAL = ((-0.121, -0.026), (-0.111, 0.111))  # tray floor inside the walls, fixture frame
+
+
+def _seat_world(fx: dict) -> dict[str, np.ndarray]:
+    names = [k for k in FIXTURE_LOCAL if k.startswith("seat_")]
+    w = _to_world(np.array([FIXTURE_LOCAL[n] for n in names]), fx["pos"][0], fx["pos"][1], fx["yaw"])
+    return {n[len("seat_"):]: p for n, p in zip(names, w)}
+
+
+def seat_occupancy(rgb: np.ndarray, cam: Camera, fx: dict, exclude: np.ndarray | None = None,
+                   min_visible: float = 0.12) -> dict[str, float]:
+    """Fraction of grey (part) pixels on each bore / pocket mouth in a goal view; NaN when hidden."""
+    import cv2
+
+    hsv = cv2.cvtColor(_u8(rgb), cv2.COLOR_RGB2HSV)
+    grey = (hsv[..., 1] < 80) & (hsv[..., 2] > 80)
+    out = {}
+    ang = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    for seat, p in _seat_world(fx).items():
+        if seat not in SEAT_RADIUS:
+            continue
+        r = 0.7 * SEAT_RADIUS[seat]
+        ring = np.stack([p[0] + r * np.cos(ang), p[1] + r * np.sin(ang), np.full(24, p[2] + 0.008)], 1)
+        uv, ok = cam.project(ring)
+        m = np.zeros(grey.shape, np.uint8)
+        cv2.fillPoly(m, [np.round(uv).astype(np.int32)], 1)
+        m = m.astype(bool)
+        vis = m & ~exclude if exclude is not None else m
+        out[seat] = float(grey[vis].mean()) if m.sum() and vis.sum() > min_visible * m.sum() else float("nan")
+    return out
+
+
+def goal_targets(rgb: np.ndarray, cam: Camera, fx: dict, exclude: np.ndarray | None = None,
+                 min_occupied: float = 0.3) -> list[dict]:
+    """[{kit_id, seat, point (world), conf}] from the goal wrist view and the start's fixture pose.
+    Bores and pockets: the most occupied visible seat of each kind (if clearly occupied). When none is
+    visibly occupied but some are hidden by the gripper, the hidden one is taken (low confidence).
+    Tray: part blobs whose ray lands on the tray floor, classed like start parts."""
+    occ = seat_occupancy(rgb, cam, fx, exclude)
+    seats = _seat_world(fx)
+    out = []
+    for kind in ("bore", "hex"):
+        cands = {k: v for k, v in occ.items() if k.startswith(kind)}
+        seen = {k: v for k, v in cands.items() if not math.isnan(v)}
+        hidden = [k for k, v in cands.items() if math.isnan(v)]
+        if seen and max(seen.values()) >= min_occupied:
+            k = max(seen, key=seen.get)
+            out.append({"kit_id": SEAT_CLASS[k], "seat": k, "point": seats[k], "conf": min(1.0, 0.5 + seen[k])})
+        elif hidden and kind == "bore":
+            # No visible bore is full but the gripper hides some: resolved in detect() from the start scene
+            # (the hidden bore whose bolt is most likely among the start parts), only if a pocket is used too.
+            out.append({"kit_id": None, "seat": None, "hidden": hidden, "conf": 0.55, "point_of": seats})
+    # Tray: non-cyan, grey, lit blobs on the tray floor (its cyan is brighter than the parts).
+    import cv2
+
+    hsv = cv2.cvtColor(_u8(rgb), cv2.COLOR_RGB2HSV)
+    (xa, xb), (ya, yb) = TRAY_LOCAL
+    floor = _to_world(np.array([[xa, ya, 0.004], [xb, ya, 0.004], [xb, yb, 0.004], [xa, yb, 0.004]]), *fx["pos"][:2], fx["yaw"])
+    uv, _ = cam.project(floor)
+    tray = np.zeros(hsv.shape[:2], np.uint8)
+    cv2.fillPoly(tray, [np.round(uv).astype(np.int32)], 1)
+    m = tray.astype(bool) & ~cyan_mask(rgb) & (hsv[..., 1] < 60) & (hsv[..., 2] > 80)
+    if exclude is not None:
+        m &= ~exclude
+    m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)).astype(bool)
+    zero = np.zeros(m.shape, np.float32)
+    for b in blobs(m, zero + 100, zero, None, min_area=25):
+        f = blob_features(b, cam)
+        out.append({"kit_id": None, "seat": "tray", "point": ray_plane(cam, np.array(f["uv"]), 0.015),
+                    "uv": f["uv"], "conf": 0.9, "cands": tray_candidates(f), "ll": class_loglik(f)})
+    return out
+
+
+_LYING_LEN = {}
+for (_c, _pose), (_m, _) in PART_MODEL.items():
+    _LYING_LEN[_c] = max(_LYING_LEN.get(_c, 0.0), _m[0])
+
+
+def tray_candidates(f: dict) -> list[str]:
+    """Classes a goal-view tray blob can be. The gripper often hides part of the tray, so the blob's
+    length is only a lower bound; a ring (hole) is a washer, a long solid blob as wide as a bolt head a bolt."""
+    cands = [c for c, n in _LYING_LEN.items() if n >= 0.8 * f["len"]]
+    if f["hole"] > 0.2:
+        cands = [c for c in cands if c.startswith("washer")]
+    elif f["len"] > 75 and f["wid"] > 50 and f["hole"] < 0.08:
+        cands = [c for c in cands if c.startswith("bolt")]
+    return cands or list(_LYING_LEN)
+
+
+def resolve_targets(targets: list[dict], parts: list[dict]) -> list[dict]:
+    """Fill in what the goal view alone left open, from the start parts: a tray part's class (the candidate
+    most likely present at the start) and a gripper-hidden bore (only when a pocket is used as well)."""
+    def present(c: str) -> float:  # how surely some start blob is this class (posterior, best blob)
+        return max((_softmax_score(p["ll"], c) for p in parts), default=0.0)
+
+    out = []
+    has_hex = any(t["seat"] and t["seat"].startswith("hex") for t in targets)
+    for t in targets:
+        if t["seat"] == "tray" and t.get("yolo_cls"):
+            t = dict(t, kit_id=t["yolo_cls"])
+        elif t["seat"] == "tray":
+            cands = t["cands"]
+            t = dict(t, kit_id=max(cands, key=lambda c: present(c) if parts else t["ll"][c]))
+        elif t["seat"] is None:
+            if not has_hex:
+                continue
+            seat = max(t["hidden"], key=lambda k: present(SEAT_CLASS[k]))
+            t = dict(t, seat=seat, kit_id=SEAT_CLASS[seat], point=t["point_of"][seat])
+        out.append(t)
+    return out
+
+
+def goal_detections(targets: list[dict], gcam: Camera, side_cams: dict[str, Camera]) -> dict[str, list[tuple]]:
+    """Goal-view detections that make perception.scene.targets_from_goal return `targets`: a seated part's
+    centre on its seat axis in the goal wrist view and in the side views (through the cameras the
+    estimator will use for them), a tray part's centre where it was seen in the goal wrist view."""
+    out: dict[str, list[tuple]] = {"wrist": [], **{v: [] for v in side_cams}}
+    for t in targets:
+        ch = INDEX[(t["kit_id"], "centre")]
+        if t["seat"] == "tray":
+            # targets_from_goal intersects the ray with the tray floor + the class's lowest resting height
+            out["wrist"].append((ch, float(t["uv"][0]), float(t["uv"][1]), t["conf"]))
+            continue
+        p = np.asarray(t["point"], float) + [0.0, 0.0, 0.01]
+        for view, cam in [("wrist", gcam), *side_cams.items()]:
+            uv, _ = cam.project(p[None])
+            out[view].append((ch, float(uv[0, 0]), float(uv[0, 1]), t["conf"]))
+    return out
+
+
+YOLO_WEIGHT = 30.0  # log-likelihood added per view for the class a learned detector box gives (x its conf)
+
+
+def _match_box(uv, boxes: list[dict], min_px: float = 10.0) -> dict | None:
+    """The part box (not the fixture) whose centre is nearest `uv`, within half its size (>= min_px)."""
+    best = None
+    for b in boxes:
+        if b["cls"] == "fixture":
+            continue
+        x0, y0, x1, y1 = b["box"]
+        d = float(np.hypot(b["centre"][0] - uv[0], b["centre"][1] - uv[1]))
+        if d <= max(min_px, 0.5 * max(x1 - x0, y1 - y0)) and (best is None or d < best[0]):
+            best = (d, b)
+    return None if best is None else best[1]
+
+
+def add_box_votes(parts: list[dict], boxes: dict[str, list[dict]]) -> None:
+    """Learned detector (perception/w3joe_detector.py) as the classifier of the classical blobs: each view's
+    matching box adds YOLO_WEIGHT x conf to its class. Geometry stays classical."""
+    for p in parts:
+        for view, f in p["views"].items():
+            b = _match_box(f["uv"], boxes.get(view, []))
+            if b is not None and b["cls"] in p["ll"]:
+                p["ll"] = dict(p["ll"])
+                p["ll"][b["cls"]] += YOLO_WEIGHT * b["conf"]
+                p.setdefault("boxes", {})[view] = (b["cls"], b["conf"])
+
+
+# ------------------------------------------------------------------ entry point
+
+
+def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | None, joint_pos,
+           side_cams: dict[str, Camera] | None = None, part_views: tuple[str, ...] = ("wrist", "right"),
+           box_detector=None) -> tuple[dict[str, list[tuple]], dict[str, list[tuple]], dict]:
+    """images / goal_images: view -> HxWx3 RGB (float 0..1 or uint8). Returns (dets, gdets, info) in the
+    keypoint network's format for estimator.scene_from_detections.
+    - Fixture from the wrist view; side cameras calibrated on it (silhouette fit from the nominal poses in
+      side_cams); the fixture's keypoints are emitted in every calibrated view, so the estimator's PnP
+      recovers the same side cameras.
+    - Parts from the wrist and right views, fused, classes jointly with the goal's needs.
+    - Targets from the goal wrist view (seat occupancy, tray blobs).
+    - box_detector (optional, e.g. perception.w3joe_detector.get()): its boxes vote on every blob's class and
+      name the tray parts of the goal view."""
+    if side_cams is None:
+        from .estimator import NOMINAL_SIDE as side_cams  # noqa: N811
+    cam = wrist_camera(joint_pos)
+    grip = gripper_mask()
+    dets: dict[str, list[tuple]] = {v: [] for v in images}
+    info: dict = {}
+    fx = fit_fixture_wrist(images["wrist"], cam, exclude=grip) if "wrist" in images else None
+    info["fixture"] = fx
+    cams: dict[str, Camera] = {"wrist": cam}
+    used_side = {v: side_cams[v] for v in ("left", "right") if v in side_cams}
+    if fx is not None:
+        dets["wrist"] += fixture_detections(fx, cam)
+        for v in part_views:
+            if v == "wrist" or v not in images or v not in side_cams:
+                continue
+            cal = calibrate_side(images[v], side_cams[v], fx)
+            if cal is not None and cal[1] < 0.35:
+                cams[v] = used_side[v] = cal[0]
+                dets[v] += fixture_detections(fx, cal[0])
+    views = {}
+    for v in part_views:
+        if v in images and v in cams:
+            ex = gripper_mask(dilate=6) if v == "wrist" else robot_mask(cams[v], joint_pos)
+            views[v] = start_parts(images[v], cams[v], exclude=ex, view=v)
+    parts = fuse_parts(views, cams)
+    if box_detector is not None:
+        add_box_votes(parts, {v: box_detector.detect(images[v]) for v in views})
+    gdets: dict[str, list[tuple]] = {}
+    targets: list[dict] = []
+    if goal_images and "wrist" in goal_images:
+        from .estimator import FIXTURE_NOMINAL as FN
+
+        gcam = wrist_camera(GOAL_Q)
+        raw = goal_targets(goal_images["wrist"], gcam, fx or FN, exclude=grip)
+        if box_detector is not None and any(t["seat"] == "tray" for t in raw):
+            gboxes = box_detector.detect(goal_images["wrist"])
+            for t in raw:
+                b = _match_box(t["uv"], gboxes) if t["seat"] == "tray" else None
+                if b is not None and b["conf"] >= 0.5:
+                    t["yolo_cls"] = b["cls"]
+        targets = resolve_targets(raw, parts)
+        gdets = goal_detections(targets, gcam, {v: c for v, c in used_side.items() if v in cams})
+    info["targets"] = [{k: v for k, v in t.items() if k in ("kit_id", "seat", "conf")} for t in targets]
+    labels = assign_classes(parts, [t["kit_id"] for t in targets])
+    for v, d in part_detections(parts, labels, cams).items():
+        dets.setdefault(v, []).extend(d)
+    info["parts"] = [(lab, sorted(p["views"]), [round(float(x), 3) for x in p["xy"]]) for lab, p in zip(labels, parts)]
+    info["bolts3d"] = [b for b in (bolt_pose_3d(p, lab, cams) for p, lab in zip(parts, labels) if lab.startswith("bolt"))
+                       if b is not None]
+    return dets, gdets, info

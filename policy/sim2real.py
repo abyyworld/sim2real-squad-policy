@@ -88,7 +88,8 @@ class Session:
         self.carry = np.zeros(6)  # motion the speed guard deferred, sent before the next queued action
         self.calls = self.holds = self.sent = 0
         self.max_act_ms = 0.0
-        self.latest: tuple[int, dict] = (int(obs.get("step", 0)), obs)  # newest observation, for closed-loop planners
+        # newest observation for closed-loop planners, with the target we have really commanded ("_target")
+        self.latest: tuple[int, dict] = (int(obs.get("step", 0)), {**obs, "_target": self.q_cmd.tolist()})
         self.created = time.monotonic()
         self.thread = threading.Thread(target=self._produce, args=(obs, mode, config), daemon=True,
                                        name=f"sim2real-{episode_id[:16]}")
@@ -115,7 +116,7 @@ class Session:
                         obs_now = None
                 if self.stop:
                     break
-                batch = planner.produce(CHUNK, obs_now)
+                batch = planner.produce(getattr(planner, "chunk", CHUNK), obs_now)
                 with self.cond:
                     self.queue.extend(batch)
                     self.cond.notify_all()
@@ -130,7 +131,7 @@ class Session:
     def reply(self, step: int, joint_pos: np.ndarray, obs: dict[str, Any] | None = None) -> dict[str, Any]:
         if obs is not None and step > self.latest[0]:
             with self.cond:
-                self.latest = (step, obs)
+                self.latest = (step, {**obs, "_target": (self.q_cmd + self.carry).tolist()})
                 self.cond.notify_all()
         if step in self.replies:  # the same request again: same answer, same target
             before, reply = self.replies[step]

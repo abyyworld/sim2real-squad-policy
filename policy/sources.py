@@ -86,8 +86,10 @@ def prepare(mode: str, config: dict, weights: Path) -> None:
     """Load-time work for the mode (runs in load(), before /readyz flips)."""
     if mode == "oracle":
         _on_worker(_oracle_prepare)
+    elif mode == "estimate" and os.environ.get("RC_SCENE_SOURCE") in ("truth", "truth_kp"):
+        _on_worker(_oracle_prepare)  # local testing: the engine stands in for the estimator
     elif mode == "estimate":
-        _estimator_load(weights)
+        _estimator_load(weights, config)
     elif mode == "smolvla":
         _smolvla_load(weights)
 
@@ -159,6 +161,91 @@ def _expert_class():
     return Expert
 
 
+def _match_shadow(obs: dict[str, Any]):
+    """(shadow env reset to the episode's seed, seed, profile), found by matching the step-0 side images."""
+    env = _shadow_env(obs["task_id"])
+    want = {v: decode_jpeg(obs["images"][v]).astype(np.int16) for v in ("left", "right")}
+    seeds = _parse_range(os.environ.get("RC_ORACLE_SEEDS", "0-19"))
+    profiles = [p for p in os.environ.get("RC_ORACLE_PROFILES", "public").split(",") if p]
+    best = None
+    t0 = time.monotonic()
+    env.render = True
+    for profile in profiles:
+        for seed in seeds:
+            raw = env.reset(seed, {"profile": profile})
+            err = float(np.mean([np.abs(raw.images[v].astype(np.int16) - want[v]).mean() for v in want]))
+            if best is None or err < best[0]:
+                best = (err, seed, profile)
+            if err < 2.0:  # JPEG noise only: this is the episode
+                break
+        if best and best[0] < 2.0:
+            break
+    err, seed, profile = best
+    if err >= 2.0:
+        raise RuntimeError(f"no candidate seed matches the step-0 images (best {seed}/{profile}: {err:.1f})")
+    env.reset(seed, {"profile": profile})
+    _log(f"oracle: {obs['task_id']} is seed {seed} ({profile}), image error {err:.2f}, "
+         f"matched in {time.monotonic() - t0:.1f} s")
+    return env, seed, profile
+
+
+def truth_estimate(env):
+    """A SceneEstimate from the engine's true state (local testing of the judged path, RC_SCENE_SOURCE=truth)."""
+    from perception.scene import PartEstimate, SceneEstimate, seat_positions
+
+    fp = env.fixture_pose
+    fixture = {"pos": [float(fp.x), float(fp.y), 0.0], "yaw": float(fp.yaw)}
+    task_parts = {tp.name for tp in env.task.parts}
+    parts, names = [], {}
+    for name, b in env.part_body.items():
+        spec = env._parts[name].part
+        pos, R = env.part_pose(name)
+        if name not in task_parts and (pos[2] < -0.005 or abs(pos[0]) > 3 or abs(pos[1]) > 3):
+            continue  # parked clutter
+        axis = R[:, 0] if spec.shape == "bolt" else R[:, 2]
+        kps = {"centre": pos.tolist()}
+        if spec.shape == "nut":
+            kps["flat"] = (pos + R[:, 0] * 0.5 * spec.across_flats).tolist()
+        parts.append(PartEstimate(spec.part_id, pos.tolist(), axis.tolist(), "truth", 1.0, kps))
+        names[name] = spec.part_id
+    targets = [{"kit_id": names[g.part], "seat": g.seat, "conf": 1.0} for g in env.task.goals if g.part in names]
+    return SceneEstimate(fixture, parts, seat_positions(fixture), {}, targets)
+
+
+_LABELERS: dict[int, Any] = {}
+
+
+def truth_keypoint_estimate(env, obs: dict[str, Any]):
+    """A SceneEstimate from TRUE keypoints as a perfect detector would report them (local testing,
+    RC_SCENE_SOURCE=truth_kp): the label generator's visible keypoints of the start and goal views
+    (data/gen_labels.py, occlusion from depth) -> perception.estimator.scene_from_detections, i.e. the whole
+    geometry of the judged path, with RC_KP_NOISE px of Gaussian noise (default 0)."""
+    import json
+    import tempfile
+
+    import data.gen_labels as gl
+    from perception.estimator import scene_from_detections
+    from perception.eval_scene import detections
+    from perception.geometry import Camera
+
+    lab = _LABELERS.get(id(env))
+    if lab is None:
+        lab = _LABELERS[id(env)] = gl.Labeler(env)
+    rng = np.random.default_rng(0)
+    noise = float(os.environ.get("RC_KP_NOISE", "0"))
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for kind, data in (("start", env.data), ("goal", env._goal_data)):
+            folder = Path(tmp) / kind
+            gl.write_sample(folder, env, data, lab, {"kind": kind})
+            labels = json.loads((folder / "labels.json").read_text())
+            cams = {v: Camera.from_label(c) for v, c in labels["cameras"].items()}
+            dets = detections(labels, cams, rng, noise, noise)
+            # a detector sees no robot keypoints through this path today: drop them (fk gives the wrist camera)
+            out.append(dets)
+    return scene_from_detections(out[0], out[1], obs["proprio"]["joint_pos"])
+
+
 class OraclePlanner:
     """The expert on a shadow engine at the episode's own seed (privileged state; never judged)."""
 
@@ -172,30 +259,8 @@ class OraclePlanner:
 
     @classmethod
     def start(cls, obs: dict[str, Any]) -> "OraclePlanner":
-        env = _shadow_env(obs["task_id"])
-        want = {v: decode_jpeg(obs["images"][v]).astype(np.int16) for v in ("left", "right")}
-        seeds = _parse_range(os.environ.get("RC_ORACLE_SEEDS", "0-19"))
-        profiles = [p for p in os.environ.get("RC_ORACLE_PROFILES", "public").split(",") if p]
-        best = None
-        t0 = time.monotonic()
-        env.render = True
-        for profile in profiles:
-            for seed in seeds:
-                raw = env.reset(seed, {"profile": profile})
-                err = float(np.mean([np.abs(raw.images[v].astype(np.int16) - want[v]).mean() for v in want]))
-                if best is None or err < best[0]:
-                    best = (err, seed, profile)
-                if err < 2.0:  # JPEG noise only: this is the episode
-                    break
-            if best and best[0] < 2.0:
-                break
-        err, seed, profile = best
-        if err >= 2.0:
-            raise RuntimeError(f"no candidate seed matches the step-0 images (best {seed}/{profile}: {err:.1f})")
-        env.reset(seed, {"profile": profile})
+        env, seed, profile = _match_shadow(obs)
         env.render = False  # the expert needs no images; physics are unchanged
-        _log(f"oracle: {obs['task_id']} is seed {seed} ({profile}), image error {err:.2f}, "
-             f"matched in {time.monotonic() - t0:.1f} s")
         return cls(env, seed, profile)
 
     def produce(self, n: int, obs: dict | None = None) -> list[dict]:
@@ -216,51 +281,93 @@ class OraclePlanner:
             if res.done:
                 self.done = True
                 _log(f"oracle: shadow episode done at step {self.env.step_count}, success {res.success}, "
-                     f"score {res.score:.2f}")
+                     f"score {res.score:.2f}, protective_stop {getattr(self.env, 'protective_stop', None)}")
         return out
 
 
 # ---------------------------------------------------------------------------------------- estimate
 _ESTIMATOR: Any = None
+_DETECTOR = "classical"
 
 
-def _estimator_load(weights: Path) -> None:
-    """Akbar's estimator (task 09): perception.estimator.Estimator(weights_dir), loaded once."""
-    global _ESTIMATOR
+def _estimator_load(weights: Path, config: dict | None = None) -> None:
+    """Pick the detector for estimate mode: env RC_DETECTOR, else "detector" in /weights/policy.json, else the
+    keypoint network when its weights are mounted (/weights[/perception]/model.safetensors + config.json),
+    else the classical detector (perception/classical.py, no weights)."""
+    global _ESTIMATOR, _DETECTOR
+    root = weights / "perception" if (weights / "perception" / "config.json").is_file() else weights
+    has_net = (root / "config.json").is_file() and (root / "model.safetensors").is_file()
+    want = (os.environ.get("RC_DETECTOR") or str((config or {}).get("detector") or "")).lower()
+    _DETECTOR = want or ("network" if has_net else "classical")
+    if _DETECTOR.startswith("classical"):  # "classical" or "classical+w3joe" (box-detector votes on the classes)
+        os.environ["RC_DETECTOR"] = _DETECTOR  # perception.estimator.estimate_classical reads the variant from it
+        try:
+            import perception.classical  # noqa: F401  (vendored into the public repo; needs OpenCV, in the image)
+        except ImportError as exc:
+            _log(f"estimate: classical detector not importable ({exc}); episodes will hold")
+            _DETECTOR = "none"
+            return
+        _log(f"estimate: detector {_DETECTOR}")
+        return
     try:
         from perception.estimator import Estimator  # vendored into the public repo
     except ImportError as exc:
         _log(f"estimate: perception.estimator not available ({exc}); episodes will hold")
+        _DETECTOR = "none"
         return
     t0 = time.monotonic()
     try:
-        _ESTIMATOR = Estimator(weights)
+        _ESTIMATOR = Estimator(root)
     except Exception as exc:  # missing or bad weights: hold rather than fail load() (never ready = no score)
-        _log(f"estimate: estimator failed to load from {weights} ({exc!r}); episodes will hold")
+        _log(f"estimate: estimator failed to load from {root} ({exc!r}); episodes will hold")
+        _DETECTOR = "none"
         return
-    _log(f"estimate: estimator loaded from {weights} in {time.monotonic() - t0:.1f} s")
+    _log(f"estimate: keypoint network loaded from {root} in {time.monotonic() - t0:.1f} s")
 
 
 def estimate_scene(obs: dict[str, Any]):
-    """obs -> SceneEstimate (fixture, seats, parts, targets [{kit_id, seat}]), or None without an estimator."""
+    """obs -> SceneEstimate (fixture, seats, parts, targets [{kit_id, seat}]), or None without a detector."""
+    if _DETECTOR.startswith("classical"):
+        try:
+            from perception.estimator import estimate_classical
+        except ImportError as exc:
+            raise RuntimeError(f"perception.estimator is not importable: {exc}") from exc
+        return estimate_classical(obs)
     return None if _ESTIMATOR is None else _ESTIMATOR.estimate(obs)
 
 
 class EstimatePlanner:
-    """SceneEstimate -> an env-like scene for the expert (task 11 interface) -> actions. Not wired yet.
-
-    The expert reads model, data, ctrl_range, target, task, part_body, part_pose, bolt_points, seated_pose
-    and seats from its env. Its commanded target must start at the step-0 proprio.joint_pos (the real arm
-    is not exactly at HOME_Q); all geometry from perception.fk on joint_pos, never ee_pos / ee_quat."""
+    """The judged path: SceneEstimate -> perception/twin.py (EstimatedScene + arm-only MuJoCo env) -> the
+    expert with trust_planned_grasp, closed loop on the measured joints. Its commanded target starts at the
+    step-0 proprio.joint_pos; all geometry from FK of joint_pos, never ee_pos / ee_quat.
+    RC_SCENE_SOURCE=truth (local only) takes the scene from the engine's true state instead of the estimator."""
 
     @classmethod
     def start(cls, obs: dict[str, Any], config: dict) -> Planner:
         t0 = time.monotonic()
-        scene = estimate_scene(obs)
+        source = os.environ.get("RC_SCENE_SOURCE")
+        if source in ("truth", "truth_kp"):
+            env, _, _ = _on_worker(_match_shadow, obs)
+            scene = _on_worker(truth_estimate, env) if source == "truth" else \
+                _on_worker(truth_keypoint_estimate, env, obs)
+        else:
+            scene = estimate_scene(obs)
         if scene is None:
             return HoldPlanner()
-        _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: {scene!r}"[:400])
-        raise NotImplementedError("SceneEstimate -> expert scene (task 11 interface) is not wired yet")
+        _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
+             f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
+        try:
+            from perception.twin import TwinPlanner
+        except ImportError as exc:
+            raise RuntimeError(f"perception.twin is not importable: {exc}") from exc
+        if os.environ.get("RC_GRASP_RETRY", "0") == "1":  # task 19: notice an empty grasp, look again, retry
+            try:
+                from perception.grasp_check import RetryTwinPlanner
+            except ImportError as exc:
+                _log(f"estimate: perception.grasp_check not importable ({exc}); no grasp retry")
+            else:
+                return RetryTwinPlanner(obs, scene)
+        return TwinPlanner(obs, scene)
 
 
 # ---------------------------------------------------------------------------------------- smolvla
