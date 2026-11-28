@@ -72,24 +72,26 @@ def _side_support(cls: str, xyz: np.ndarray, views: list[str], cams: dict, dets:
     return total
 
 
-def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current: str, fit_m: float = 0.011,
-                   side_px: float = 12.0, reach_px: float = 150.0) -> tuple[str, tuple, tuple] | None:
+def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current: str, mode: str = "safe",
+                   fit_m: float = 0.011, side_px: float = 12.0, reach_px: float = 150.0) -> tuple[str, tuple, tuple] | None:
     """A bolt's kit id from its MEASURED length, when the measurement contradicts the network's class.
 
     The three bolts differ by 22-32 mm in head-to-tip keypoint distance (55 / 77.5 / 109 mm), far more than the
     keypoints' error, and unlike appearance that does not depend on what else is in the scene (a lone M24 was read
     as M30 on random tasks; our 47 tasks always show bolts in pairs). Head and tip peaks of ANY bolt class on
     opposite sides of the wrist centre are paired. Each (class, pose) hypothesis puts the head and tip rays at that
-    pose's keypoint heights (classical.BOLT_SHAPE) and is kept when the 3D distance is within fit_m of the class's
-    length. One camera cannot tell a short lying bolt from a longer leaning one, so the side views decide the pose:
-    a hypothesis is supported by a `tip` peak (any bolt class) where its 3D tip projects (a leaning or standing
-    tip is 6-12 cm above the table: tens of pixels away from the lying one).
-    Returns (kit, head peak, tip peak) to relabel the spot, or None to keep the network's class:
-    - side views see a tip: the best-supported fitting hypothesis wins if it is another class and clearly better
-      supported than every fitting hypothesis of `current`;
-    - no side evidence: only if `current` fits in NO pose and exactly one other class fits lying."""
+    pose's keypoint heights (classical.BOLT_SHAPE) and FITS when the 3D distance is within fit_m of the class's
+    length. Returns (kit, head peak, tip peak) to relabel the spot, or None to keep the network's class.
+    - mode "safe": only when `current` fits in NO pose (a bolt cannot look longer than it is, so this catches a
+      long bolt read as a shorter one) and exactly one other class fits lying. Held-out, 47 tasks, eval profile:
+      fixes all 10 M30-read-as-M24, adds none.
+    - mode "side": also when the side views confirm another hypothesis. One camera cannot tell a short lying bolt
+      from a longer leaning one, but the hypotheses put head, centre and tip at different 3D points; a hypothesis
+      scores one per (side view, keypoint) with a peak of that keypoint name where it projects. It wins if it is
+      another class, has at least 3 such confirmations, and 2 more than any fitting hypothesis of `current`.
+      (A first version that counted the tip alone matched other bolts' tips: +19 errors on the same set.)"""
     try:
-        from .classical import BOLT_LEN, BOLT_SHAPE
+        from .classical import BOLT_CENTRE_FRAC, BOLT_HEAD_H, BOLT_LEN, BOLT_SHAPE
     except Exception:  # noqa: BLE001
         return None
     wrist = dets.get("wrist", [])
@@ -117,40 +119,44 @@ def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current:
     if pair is None:
         return None
     _, h, t = pair
-    side_tips = {v: [(u, w, sc) for ch, u, w, sc in d if is_kp(ch, "tip")] for v, d in dets.items() if v != "wrist"}
-    fit: dict[tuple[str, str], tuple[float, float]] = {}  # (kit, pose) -> (length residual, side support of the tip)
+    side = {v: {n: [(u, w) for ch, u, w, _ in d if is_kp(ch, n)] for n in ("head", "tip", "centre")}
+            for v, d in dets.items() if v != "wrist" and v in cams}
+    fit: dict[tuple[str, str], tuple[float, int]] = {}  # (kit, pose) -> (length residual, side confirmations)
     for kit, poses in BOLT_SHAPE.items():
+        # Every bolt can stand on its head (random tasks start M16 / M24 that way; the table has it for M30 only):
+        # head keypoint at half the head's height, tip one keypoint length above it.
+        poses = {"standing": (0.5 * BOLT_HEAD_H[kit], 0.5 * BOLT_HEAD_H[kit] + BOLT_LEN[kit]), **poses}
         for pose, (zh, zt) in poses.items():
-            tip3 = ray_plane(cam, np.array(t[:2]), zt)
-            r = abs(float(np.linalg.norm(ray_plane(cam, np.array(h[:2]), zh) - tip3)) - BOLT_LEN[kit])
+            head3, tip3 = ray_plane(cam, np.array(h[:2]), zh), ray_plane(cam, np.array(t[:2]), zt)
+            r = abs(float(np.linalg.norm(head3 - tip3)) - BOLT_LEN[kit])
             if r > fit_m:
                 continue
-            sup = 0.0
-            for v, peaks in side_tips.items():
-                if v not in cams:
-                    continue
-                uv, ok = cams[v].project(tip3[None])
-                if ok[0]:
-                    sup += max((sc for u, w, sc in peaks if (u - uv[0, 0]) ** 2 + (w - uv[0, 1]) ** 2 <= side_px ** 2),
-                               default=0.0)
-            fit[(kit, pose)] = (r, sup)
+            n = 0
+            if mode == "side":
+                pts = {"head": head3, "tip": tip3, "centre": head3 + BOLT_CENTRE_FRAC * (tip3 - head3)}
+                for v, peaks in side.items():
+                    for name, p3 in pts.items():
+                        uv, ok = cams[v].project(p3[None])
+                        if ok[0] and any((u - uv[0, 0]) ** 2 + (w - uv[0, 1]) ** 2 <= side_px ** 2 for u, w in peaks[name]):
+                            n += 1
+            fit[(kit, pose)] = (r, n)
     if not fit:
         return None
     cur = [v for (k, _), v in fit.items() if k == current]
-    if max(v[1] for v in fit.values()) > 0.0:  # a side view sees a tip where some hypothesis puts it
+    if not cur:  # the network's class explains the measurement in no pose
+        lying = [k for (k, pose) in fit if pose == "lying"]
+        if len(lying) == 1:
+            return lying[0], h, t
+    if mode == "side":
         best = max(fit, key=lambda k: (fit[k][1], -fit[k][0]))
-        if best[0] != current and fit[best][1] >= 0.5 and fit[best][1] - max((v[1] for v in cur), default=0.0) >= 0.3:
+        if best[0] != current and fit[best][1] >= 3 and fit[best][1] - max((v[1] for v in cur), default=0) >= 2:
             return best[0], h, t
-        return None
-    if cur:
-        return None  # wrist only, and the network's class explains the measurement in some pose
-    lying = [k for (k, pose) in fit if pose == "lying"]
-    return (lying[0], h, t) if len(lying) == 1 else None
+    return None
 
 
 def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_px: float = 12.0,
            min_votes: float = 0.5, merge_m: float = 0.03, virtual: bool = True, dup_m: float = 0.025,
-           real: bool = False, metric: bool = False) -> dict[str, list[tuple]]:
+           real: bool = False, metric: bool | str = False, info: dict | None = None) -> dict[str, list[tuple]]:
     cams = cameras(dets, joint_pos, real)
     sides = [v for v in ("left", "right") if v in dets]
     wrist = dets.get("wrist", [])
@@ -169,9 +175,12 @@ def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_p
         if best[0] >= min_votes:
             ch, u, v, s = best[1]
             if metric and CENTRE[ch].startswith("bolt"):
-                fix = bolt_by_length((u, v), dets, cams, CENTRE[ch], side_px=side_px)
+                fix = bolt_by_length((u, v), dets, cams, CENTRE[ch], mode=metric if isinstance(metric, str) else "safe",
+                                     side_px=side_px)
                 if fix is not None:  # relabel the centre, and give the new class its head and tip peaks
                     kit, h, t = fix
+                    if info is not None:
+                        info.setdefault("relabelled", []).append((CENTRE[ch], kit))
                     best = (best[0], (INDEX[(kit, "centre")], u, v, s),
                             ray_plane(cams["wrist"], np.array([u, v]), min(PART_CENTRE_Z[kit].values())))
                     keep_other += [(INDEX[(kit, "head")], h[0], h[1], h[2]), (INDEX[(kit, "tip")], t[0], t[1], t[2])]
@@ -212,6 +221,8 @@ def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_p
                 if any(np.linalg.norm(best[2][:2] - p[:2]) < merge_m for p in placed):
                     continue
                 uv, _ = cams["wrist"].project(best[2][None])
+                if info is not None:  # placed from the side views only: position to ~1-2 cm, not the wrist's ~1 mm
+                    info.setdefault("side_only", []).append([float(x) for x in best[2]])
                 new_wrist.append((best[1], float(uv[0, 0]), float(uv[0, 1]), min(best[0] / (1 + len(other)), 1.0)))
                 placed.append(best[2])
                 placed_cls.append(CENTRE[best[1]])
@@ -258,6 +269,42 @@ def goal_changes(start: dict[str, list[tuple]], goal: dict[str, list[tuple]], px
     return out
 
 
+def classical_targets(images: dict, goal_images: dict, joint_pos, instruction: str = "") -> list[dict] | None:
+    """The classical goal reader's targets, for the network path (hybrid: network scene + classical goal views).
+
+    images / goal_images: {view: float32 HxWx3 in [0, 1]} (estimator.decode_image). Returns the list to put in
+    SceneEstimate.targets, or None when there are no goal views or the reader fails (keep the network's own).
+    Why: read from the goal views, the network takes a seated part's size from its seat and fires several classes
+    on a part in the tray. Held-out, 47 tasks, 920 episodes per profile: goal list exactly right 65.1 / 57.4% with
+    the network's own reading (an extra seat target in 11.2 / 20.0% of episodes), 96.7 / 95.5% with this reader
+    on the same network scene (0 extra seat targets); each target's kit is a part of the network's scene in
+    97.0 / 94.5% of episodes. Costs one classical pass (about 0.2-1 s on CPU), once per episode."""
+    if not goal_images:
+        return None
+    try:
+        from .classical import detect
+
+        info = detect(images, goal_images, joint_pos, NOMINAL_SIDE, instruction=instruction)[2]
+    except Exception as exc:  # noqa: BLE001 - never take the policy down over the goal reader
+        print(f"[net_post] classical goal reader failed ({exc!r}): keeping the network's targets", flush=True)
+        return None
+    if "targets" not in info:
+        return None
+    return [{k: t[k] for k in ("kit_id", "seat", "on", "pose", "conf", "order") if k in t} for t in info["targets"]]
+
+
+def finish(scene, info: dict | None, low_conf: float = 0.5, near_m: float = 0.015):
+    """Mark the parts a planner should LOOK at before acting on them: `part.guess = True` (the engine twin's look
+    then searches around it) for a part placed from the side views only (refine's info["side_only"]: the wrist
+    camera did not see it, so its position is good to 1-2 cm, not 1 mm) and for a part whose confidence is below
+    `low_conf`. Every other part gets guess = False. Returns the scene."""
+    side_only = [np.asarray(x, float) for x in (info or {}).get("side_only", [])]
+    for p in scene.parts:
+        xy = np.asarray(p.pos[:2], float)
+        p.guess = bool(p.conf < low_conf or any(np.linalg.norm(xy - s[:2]) <= near_m for s in side_only))
+    return scene
+
+
 _GOAL_CACHE: dict = {}  # goal-view key -> filtered goal detections of that episode (computed once, at the start)
 
 
@@ -299,25 +346,26 @@ BOLT_DIMS = {"bolt_m16x50": (0.050, 0.010, 0.024, 0.016), "bolt_m24x70": (0.070,
              "bolt_m30x100": (0.100, 0.0187, 0.046, 0.030)}  # length, head height, head across flats, shank diameter
 
 
-def measure_kit(kit: str, state: str, kp: dict[str, np.ndarray], cam: Camera) -> dict | None:
-    """The part's SIZE measured from its keypoints, independent of what the network called it.
+def measure_kit(kit: str, state: str, kp: dict[str, np.ndarray], cam: Camera, nuts: bool = False) -> dict | None:
+    """A lying BOLT's size measured from its keypoints, independent of what the network called it.
 
     kp: keypoints as world points on any plane (their wrist rays are re-cut at each candidate's own heights).
-    - nut lying flat: centre -> `flat` keypoint = half the width across flats (9 / 12 / 15 / 18 / 23 / 27.5 mm for
-      M12..M36), both at half the thickness above the table;
-    - nut on edge: face_a -> face_b = the thickness (10.8 / 14.8 / 18 / 21.5 / 25.6 / 31 mm), at half the width;
-    - bolt lying: head -> tip = length + half the head (55 / 77.5 / 109.35 mm), head at half its width, tip at half
-      the shank diameter.
-    Returns {kit, err_mm (how far the measurement is from that kit's dimension), margin_mm (how much worse the
-    next kit fits), mm (the measured dimension for the winner)} or None when the keypoints or the pose don't
-    allow it (washers, leaning / standing bolts). Adjacent nuts differ by 3-5 mm: trust it in a CLOSE look
-    (about 1 mm per pixel), not from the home pose (2 mm per pixel)."""
+    Bolt lying: head -> tip = length + half the head (55 / 77.5 / 109.35 mm), head at half its width, tip at half
+    the shank diameter. Returns {kit, err_mm (how far the measurement is from that kit's dimension), margin_mm
+    (how much worse the next kit fits), mm (the measured length)} or None (not a lying bolt, or head / tip unseen).
+    Held-out close looks (1,689 lying bolts): the measured kit is right 98.5% (M16 100%, M24 98%, M30 98%), against
+    92.4% for the network's own label in a close-up.
+    NUTS are deliberately not measured (`nuts=True` only for experiments): centre -> `flat` (half the width across
+    flats) and face_a -> face_b (thickness) gave the right size in only 68% of flat and 54% of on-edge nuts on the
+    same frames, below the network's own label (74-77%), and a large margin did not rescue it (80% at >= 3 mm).
+    A nut has six identical flats, so the `flat` keypoint has no single right place. Use a blob / silhouette
+    measurement for a nut's size."""
     def at(pt: np.ndarray, z: float) -> np.ndarray:
         r = np.asarray(pt, float) - cam.pos
         return cam.pos + r * ((z - cam.pos[2]) / r[2])
 
     res: dict[str, tuple[float, float]] = {}
-    if kit.startswith("nut"):
+    if kit.startswith("nut") and nuts:
         for k, (af, th) in NUT_DIMS.items():
             if state == "flat" and "centre" in kp and "flat" in kp:
                 d = float(np.linalg.norm(at(kp["flat"], th / 2) - at(kp["centre"], th / 2)))
@@ -352,9 +400,10 @@ def look(estimator, image: np.ndarray, joint_pos, hint_xy=None, kit_id: str | No
     Pass kit_id (what the scene estimate says the part is): a close-up cannot tell sizes apart (held-out look
     frames: position 1.8 mm median, part found 97%, but the size is right only 81% of the time: bolts 90%, nuts
     70%), so the result keeps YOUR kit_id, filters to its family, and puts the part at that kit's resting heights:
-    `measured` is the part's size from its keypoints (measure_kit: {kit, err_mm, margin_mm, mm} or None), which
-    does not depend on what the network or the caller called it: compare `measured["kit"]` with the seat before a
-    placement that a wrong size would zero, when margin_mm is comfortable (>= 2 mm for nuts).
+    `measured` is a lying BOLT's size from its head-to-tip length (measure_kit: {kit, err_mm, margin_mm, mm}), which
+    does not depend on what the network or the caller called it and is right 98.5% of the time in held-out close
+    looks: compare `measured["kit"]` with the bore before inserting. It is None for nuts and washers (keypoints
+    cannot measure a nut's size: see measure_kit) and for bolts that are not lying.
     `pos_by_state` has every pose the kit can rest in (the wrist ray through the detected centre at that pose's
     height). `pos` / `state`: the pose that lands within still_m of hint_xy if one does (the part has not moved:
     a bolt believed leaning that still leans), else the lowest pose (a fallen bolt lies). `seen_as` is what the

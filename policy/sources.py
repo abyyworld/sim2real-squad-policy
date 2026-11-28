@@ -498,7 +498,8 @@ def with_text_goals(scene, obs: dict[str, Any]):
     scene.reread_goals = lambda parts: read_goals(parts, image, instruction, tray_xy=tray[:2] if tray else None)
     if text:
         text = _which_part_from_image(text, scene.targets, instruction)
-        text = _keep_image_seats(text, scene.targets)
+        text = _views_win_where(text, scene.targets, instruction, scene.parts)
+        text = _keep_image_seats(text, scene.targets, instruction)
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
              f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
         scene.targets = text
@@ -512,10 +513,69 @@ def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None) -
     text = text_targets(parts, instruction, tray_xy=tray_xy)
     if not text:
         return [dict(t) for t in image]
-    return _keep_image_seats(_which_part_from_image(text, image, instruction), image)
+    text = _views_win_where(_which_part_from_image(text, image, instruction), image, instruction, parts)
+    return _keep_image_seats(text, image, instruction)
 
 
-def _keep_image_seats(text: list[dict], image: list[dict]) -> list[dict]:
+# The instruction names the seat itself ("the M30 pocket", "the largest hole", "the middle hex pocket"): the
+# text is exact about WHERE then, and the goal views never move it.
+_SEAT_NAMED = __import__("re").compile(
+    r"\bm\s*\d+\b|\b(larg|small|big|middle|medium|tin|wid|narrow)\w*\s+(?:\w+\s+)?(hole|bore|pocket|opening|socket)\b",
+    __import__("re").I)
+
+
+def _views_win_where(text: list[dict], image: list[dict], instruction: str, parts: list | None = None) -> list[dict]:
+    """"The nut in the hex pocket that fits it": the text derives the pocket from the DETECTED size, and a size
+    read one off sends the part to the wrong seat (random set triage #3: 10 failed episodes, e.g. r1_018 an M36
+    nut read as M30 -> hex_m30, while the goal views showed nut_m36 -> hex_m36). The goal views see the seat
+    itself filled, so on a same-kind disagreement they win on WHERE (coord/GENERAL_POLICY.md step 2); the text
+    keeps WHICH part (its part_index) and the goal order. Only when the instruction names no seat by size or
+    rank, the views show no part of that kind in the text's seat, and exactly one view seat of the same type
+    (hole / pocket) is left that no text goal takes. The part is relabelled to the class the views show there
+    when no other part has that class (the engine twin then builds it at the right size). A washer that goes
+    under the moved bolt moves with it. RC_VIEWS_WIN_WHERE=0 turns it off."""
+    if os.environ.get("RC_VIEWS_WIN_WHERE", "1") == "0" or not text or not image or _SEAT_NAMED.search(instruction or ""):
+        return text
+    kind = lambda k: str(k).split("_")[0]  # noqa: E731
+    out = [dict(t) for t in text]
+    views = [i for i in image if float(i.get("conf", 0)) >= 1.0
+             and str(i.get("seat") or "").split("_")[0] in ("bore", "hex") and kind(i.get("kit_id")) in ("bolt", "nut")]
+    used = set()
+    for t in out:
+        seat, k = str(t.get("seat") or ""), kind(t.get("kit_id"))
+        if k not in ("bolt", "nut") or seat.split("_")[0] not in ("bore", "hex"):
+            continue
+        if any(kind(v["kit_id"]) == k and v["seat"] == seat for v in views):
+            continue  # the views agree (or show this kind there too)
+        taken = {str(o.get("seat")) for o in out}
+        cands = [v for v in views if kind(v["kit_id"]) == k and v["seat"].split("_")[0] == seat.split("_")[0]
+                 and v["seat"] not in taken and v["seat"] not in used]
+        if len(cands) != 1:
+            if cands:
+                _log(f"goal views: {t['kit_id']} -> {seat} disagrees, {len(cands)} view seats: text kept")
+            continue
+        v = cands[0]
+        used.add(v["seat"])
+        _log(f"goal views win on where: {t['kit_id']} -> {seat} becomes {v['kit_id']} -> {v['seat']} "
+             f"(the instruction names no seat; the detected size was likely one off)")
+        for o in out:  # a washer under this bolt follows it
+            if o is not t and kind(o.get("kit_id")) == "washer" and str(o.get("seat")) == seat:
+                o["seat"] = v["seat"]
+        idx = t.get("part_index")
+        if parts is not None and idx is not None and 0 <= int(idx) < len(parts) \
+                and not any(str(p.kit_id) == v["kit_id"] for j, p in enumerate(parts) if j != int(idx)):
+            _log(f"part {idx} relabelled {parts[int(idx)].kit_id} -> {v['kit_id']} (the goal views' class there)")
+            parts[int(idx)].kit_id = v["kit_id"]
+            t["kit_id"] = v["kit_id"]
+            for o in out:
+                if o.get("on_index") == idx:
+                    o["on"] = v["kit_id"]
+        t["seat"] = v["seat"]
+        t["where"] = "goal views"  # source stays "text": the engine twin re-parses when no goal says "text"
+    return out
+
+
+def _keep_image_seats(text: list[dict], image: list[dict], instruction: str = "") -> list[dict]:
     """The goal views are precise about holes and pockets (a part seated in the fixture, conf ~2) and noisy about
     the tray (the spurious (part, tray) goals of run #113). L2wt (4abdb03): on a two-goal instruction the parser
     sent the M24 bolt to the tray and dropped the M36 nut, while the views had the bolt in bore_m24. So: an image
@@ -532,16 +592,42 @@ def _keep_image_seats(text: list[dict], image: list[dict]) -> list[dict]:
         if clash is not None:
             _log(f"text goal {kit} -> tray overruled by the goal views: {kit} -> {seat}")
             clash["seat"] = seat
-        elif os.environ.get("RC_IMAGE_ADD_GOALS", "0") == "1" and not any(t["seat"] == seat for t in out) \
-                and not any(t["kit_id"] == kit for t in out):
-            # OFF by default (kp-training, random set R1-Lnet: 43/80 episodes got an EXTRA goal this way: the goal
-            # views read an EMPTY hole/pocket as the part that fits it). The text names the goal set (100/100 on the
-            # blind holdout); the goal views only correct a text tray goal above, they never add a goal.
+        elif not any(t["seat"] == seat for t in out) and not any(t["kit_id"] == kit for t in out) \
+                and _text_short_of(out, kit, instruction):
+            # Only when the text resolved FEWER goals of this part's kind than the instruction mentions (e.g. "the
+            # medium bolt", "the other nut" left unresolved): Shohjahon's DX scoreboard, 12 hidden-like reps lost when
+            # 50685c1 blocked all adds. Kinds the instruction never names are never added (R1-Lnet's 43/80 extras
+            # were empty seats read as the part that fits them). RC_IMAGE_ADD_GOALS=0 blocks every add, =1 allows all.
             _log(f"goal views add {kit} -> {seat}, which the text missed")
             out.append({"kit_id": kit, "seat": seat, "conf": float(i.get("conf", 1.0)), "source": "image"})
         else:
             _log(f"goal views suggest {kit} -> {seat}, which the text does not name: not added")
     return out
+
+
+def _text_short_of(goals: list[dict], kit: str, instruction: str) -> bool:
+    """True when the instruction mentions more parts of `kit`'s kind than the text goals resolved."""
+    mode = os.environ.get("RC_IMAGE_ADD_GOALS", "")
+    if mode in ("0", "1"):
+        return mode == "1"
+    import re
+
+    kind = str(kit).split("_")[0]
+    try:
+        from perception.goals_text import _normalise, _strip_negations
+
+        text = _strip_negations(_normalise(instruction))
+    except Exception:  # noqa: BLE001
+        text = (instruction or "").lower()
+    if not re.search(rf"\b{kind}s?\b", text):
+        return False
+    words = {"both": 2, "two": 2, "three": 3, "pair": 2}
+    plural = re.findall(rf"\b(both|two|three|pair of|all|every|each)?\s*(?:the\s+|of the\s+)?(?:\w+\s+)?{kind}s\b", text)
+    mentioned = len(re.findall(rf"\b{kind}\b", text))
+    for q in plural:
+        mentioned += words.get(q.split()[0] if q else "", 2)  # a plural without a number: at least two
+    resolved = sum(1 for g in goals if str(g.get("kit_id", "")).split("_")[0] == kind)
+    return resolved < mentioned
 
 
 def _relabel_missing_kind(parts: list, instruction: str) -> None:

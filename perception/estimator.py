@@ -128,14 +128,28 @@ class Estimator:
         dets = {k[2:]: v for k, v in found.items() if k.startswith("s/")}
         gdets = {k[2:]: v for k, v in found.items() if k.startswith("g/")}
         real = _real({k[2:]: v for k, v in imgs.items() if k.startswith("s/")}, obs)
+        info: dict = {}
         if os.environ.get("RC_NET_REFINE", "1") != "0":
             # multi-view class vote + virtual wrist detections: without it v3 misses every wrist-hidden part
             # and adds 2-3 spurious parts per episode (goal-kit id 99.2% public / 98.6% eval with it)
             from .net_post import refine
 
             dets = refine(dets, obs["proprio"]["joint_pos"], min_votes=float(os.environ.get("RC_NET_MIN_VOTES", "0.8")),
-                          real=real)
-        return scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"], real=real)
+                          real=real, metric=os.environ.get("RC_NET_METRIC", "") or False, info=info)
+        scene = scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"], real=real)
+        from .net_post import classical_targets, finish
+
+        scene = finish(scene, info)  # part.guess = True on side-view-only / low-confidence parts (the twin looks)
+        if os.environ.get("RC_NET_GOALS", "classical") == "classical":
+            # Hybrid (kp-training, held-out 47 tasks x 920 eps/profile): network scene + the CLASSICAL goal-view
+            # reader: goal list exactly right 65.1/57.4% -> 96.7/95.5%, 0 extra seat targets. RC_NET_GOALS=network
+            # keeps the network's own goal-view reading.
+            t = classical_targets({k[2:]: v for k, v in imgs.items() if k.startswith("s/")},
+                                  {k[2:]: v for k, v in imgs.items() if k.startswith("g/")},
+                                  obs["proprio"]["joint_pos"], str(obs.get("instruction") or ""))
+            if t is not None:
+                scene.targets = t
+        return scene
 
 
 _EST: Estimator | None = None

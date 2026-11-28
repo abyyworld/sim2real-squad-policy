@@ -293,6 +293,9 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
         if not 0.9 * full <= length <= 1.18 * full:
             why.append(f"blob {out['blob_mm']} mm is not a {1000 * full:.0f} mm bolt")
             return None  # merged with a neighbour, or partly hidden
+        if width > 1.25 * 1.1547 * af:
+            why.append(f"blob {out['blob_mm']} mm is too wide for a {1000 * af:.0f} mm bolt")
+            return None  # no lying bolt is wider than its head: two parts in one blob
         lo, hi = float(q.min()), float(q.max())
         mid = c + major * 0.5 * (lo + hi)
         span = hi - lo

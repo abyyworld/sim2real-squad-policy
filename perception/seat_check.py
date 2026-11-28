@@ -26,6 +26,7 @@ Nothing here imports rc_engine; the twin's engine is the vendored rc_twin_engine
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 from types import SimpleNamespace
@@ -44,8 +45,15 @@ def _log(msg: str) -> None:
     print(f"[seat-check] {msg}", flush=True)
 
 
+def mode() -> str:
+    """RC_TWIN_VERIFY_ALL: "1" = check after every placement + final audit; "audit" = the final audit only (the
+    per-placement looks cost steps on episodes that succeed anyway); anything else = off."""
+    v = os.environ.get("RC_TWIN_VERIFY_ALL", "0").strip().lower()
+    return "all" if v in ("1", "true", "on", "yes", "all") else "audit" if v == "audit" else "off"
+
+
 def enabled() -> bool:
-    return os.environ.get("RC_TWIN_VERIFY_ALL", "0").strip().lower() in ("1", "true", "on", "yes")
+    return mode() != "off"
 
 
 def _shape(planner, name: str) -> str:
@@ -142,7 +150,9 @@ def judge(planner, goal, m: dict, expect_state: str) -> tuple[bool, str, tuple]:
     saved = (d.qpos.copy(), d.qvel.copy())
     try:
         tw.move_part(goal.part, pos, quat)
-        measures = env.goal_measures(goal)
+        # A bolt through a washer: judge the bolt in its bore only. The washer has its own goal, and its twin pose
+        # can be stale (T35-on: 3 seated bolts called "not seated" from a washer the twin had 0.17-0.48 m away).
+        measures = env.goal_measures(dataclasses.replace(goal, on="") if goal.seat and goal.on else goal)
     finally:
         d.qpos[:], d.qvel[:] = saved
         tw.mj.mj_forward(env.model, d)
@@ -156,8 +166,8 @@ def judge(planner, goal, m: dict, expect_state: str) -> tuple[bool, str, tuple]:
             bad.append(f"position {1000 * x.err:.1f} mm (tol {1000 * x.tol:.1f})")
         elif what == "tilt" and x.err > x.tol + TILT_MARGIN:
             bad.append(f"tilt {math.degrees(x.err):.0f} deg")
-    if m.get("where") == "table" and not bad:
-        bad.append("found off the seat")
+    # (No extra "found away from the expected spot" rule: in the tray any spot inside counts, which the engine's
+    # containment test above already judges; T35-on flagged 2 washers lying inside the tray 8 cm from their slot.)
     return (not bad), (", ".join(bad) or f"{m['state']}, within tolerance"), (pos, quat)
 
 
@@ -196,7 +206,7 @@ def check(planner, goal, why_now: str = "placed"):
 
 def verify(planner, goal):
     """After the expert placed `goal` in the twin (every seat type the twin's `_verify_seat` does not cover)."""
-    if not enabled() or _pocket_goal(planner, goal):
+    if mode() != "all" or _pocket_goal(planner, goal):
         return False
     return (yield from check(planner, goal))
 

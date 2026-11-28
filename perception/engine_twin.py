@@ -533,6 +533,11 @@ class EngineTwinPlanner:
         self._reseats: dict = {}  # seat -> times a part was placed again after the seat check
         self._seat_seen = None
         self._surveys = 0
+        self._pocket_nuts: list = []  # (part, seat) of nuts this plan put into pockets
+        self._pressed = False
+        self._again = None  # a part whose look asked for a second one, from straight above where it was found
+        self._recentred: set = set()
+        self._delivered: list = []  # (kit, seat or on) of every goal the expert has finished
         self._absent = False
         # RC_TWIN_LOOK: "auto" looks before every goal except "anywhere in the tray" ones (loose tolerance,
         # not worth the steps), "all" before every goal, "0" never. Default auto; all with RC_MOTION=1, whose
@@ -600,9 +605,14 @@ class EngineTwinPlanner:
                             continue
                     if self._wants_look(goal) and (yield from self._to_look(goal.part)):
                         self._absent = False
+                        self._again = None
                         yield (LOOK, goal.part)  # produce() re-measures the part and moves it in the twin
                         if self._absent:  # nothing there: the twin was rebuilt without it; take what is left
                             continue
+                        if self._again == goal.part and (yield from self._to_look(goal.part)):
+                            yield (LOOK, goal.part)  # seen off-centre: once more, from straight above it
+                            if self._absent:
+                                continue
                     if goal.seat and goal.seat != "tray" and not goal.on and goal.seat in self.seats_done:
                         _log(f"action {self.steps}: {goal.part} -> {goal.seat}: that seat is filled, goal dropped")
                         self.todo.pop(0)  # a second part of the class (a phantom or a duplicate), seen as it is now
@@ -624,6 +634,9 @@ class EngineTwinPlanner:
                             self._reseats[goal.seat] = self._reseats.get(goal.seat, 0) + 1
                             continue  # the goal stays first: the expert picks the part off the seat and places it again
                     self.parts_done.add(goal.part)
+                    self._delivered.append((self.twin.kit_of.get(goal.part), goal.seat or goal.on))
+                    if kind == "nut" and goal.seat.startswith("hex_"):
+                        self._pocket_nuts.append((goal.part, goal.seat))
                     if goal.seat and goal.seat != "tray":
                         self.seats_done.add(goal.seat)
                     self.todo.pop(0)
@@ -636,6 +649,15 @@ class EngineTwinPlanner:
             _log(f"action {self.steps}: {why}")
             if why.startswith("all goals"):
                 yield from self._hold(self.PARK_STEPS)  # the judge ends the episode here when it agrees
+                if self.verify and self._pocket_nuts and not self._pressed:
+                    self._pressed = True  # still running: a nut jammed a little high goes down under the pads
+                    for part_name, seat_id in list(self._pocket_nuts):
+                        try:
+                            if part_name in self.twin.kit_of:
+                                yield from self._press_nut(part_name, seat_id)
+                        except Exception as exc:
+                            _log(f"action {self.steps}: press {part_name} failed ({exc!r})")
+                    yield from self._hold(20)
                 if self.look not in ("0", "off", "no"):
                     try:  # still running: is there a part we never saw? (the step-0 view hides some behind the gripper)
                         if (yield from self._survey()):
@@ -707,9 +729,15 @@ class EngineTwinPlanner:
             return
         if abs(env.bolt_points(goal.part)["axis"][2]) > 0.3 and (yield from self._to_look(goal.part)):
             self._absent = False
+            self._again = None
             yield (LOOK, goal.part)  # believed standing: see what is really there before the hand goes for it
             if self._absent:
                 return
+            if self._again == goal.part and abs(env.bolt_points(goal.part)["axis"][2]) > 0.3 \
+                    and (yield from self._to_look(goal.part)):
+                yield (LOOK, goal.part)  # seen off-centre: once more, from straight above it
+                if self._absent:
+                    return
         for _ in range(2):
             if abs(env.bolt_points(goal.part)["axis"][2]) <= 0.3:
                 return
@@ -896,6 +924,59 @@ class EngineTwinPlanner:
             yield from ex.line(np.array([palm[0], palm[1], palm[2] - drop]), rot, 0.012)
             yield from self._flush_motion()
 
+    # Finger gap -> gripper command (measured in the engine: the opening the closing fingers stop at on a part
+    # that wide), as in perception/twin.py.
+    _GRIP_W = (0.0, 0.016, 0.024, 0.030, 0.046, 0.0531)
+    _GRIP_G = (0.073, 0.147, 0.218, 0.255, 0.357, 0.399)
+
+    def _pad_reach(self) -> float:
+        """How far below the palm site the lowest point of the finger pads is, at the twin's present opening."""
+        mujoco = self.twin.mj
+        m, d = self.twin.env.model, self.twin.env.data
+        palm, R = d.site_xpos[self.twin.env.tip], d.site_xmat[self.twin.env.tip].reshape(3, 3)
+        reach = 0.0
+        for g in range(m.ngeom):
+            if "pad" not in (m.geom(g).name or "") or m.geom_type[g] != mujoco.mjtGeom.mjGEOM_BOX:
+                continue
+            c, Rg, h = d.geom_xpos[g], d.geom_xmat[g].reshape(3, 3), m.geom_size[g]
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    for sz in (-1, 1):
+                        reach = max(reach, float(R[:, 2] @ (c + Rg @ (h * np.array([sx, sy, sz])) - palm)))
+        return reach if reach > 0.03 else 0.095
+
+    def _press_nut(self, name: str, seat_id: str):
+        """A nut can jam a few mm high and tilted in its pocket (the arm twin's finding, perception/twin.py
+        _press_nut): fingers part-open over the nut's face, straight down until the pads are 1 mm over where the
+        top of a seated nut is, a short wait, back up. A seated nut is not touched."""
+        import data.expert as E
+
+        ex, env, tt = self.expert, self.twin.env, self.twin.tt
+        part, seat = env.task.part(name).part, env.seats[seat_id]
+        _, quat = env.seated_pose(tt.Goal(part=name, seat=seat_id))
+        yaw = 2.0 * math.atan2(float(quat[3]), float(quat[0])) + math.pi / 6  # pads on two corners: the widest face
+        rot = E._top_down(ex._yaw_near(yaw))
+        width = min(part.hole + 0.006, part.across_flats - 0.014)  # pads on the ring between hole and flats
+        if width > self._GRIP_W[-1]:
+            k = (self._GRIP_G[-1] - self._GRIP_G[-2]) / (self._GRIP_W[-1] - self._GRIP_W[-2])
+            grip = float(min(1.0, self._GRIP_G[-1] + k * (width - self._GRIP_W[-1])))
+        else:
+            grip = float(np.interp(width, self._GRIP_W, self._GRIP_G))
+        yield from ex.gripper(grip, 4)
+        top = seat.floor_z + part.thickness + 0.001
+        low = np.array([seat.xy[0], seat.xy[1], top + self._pad_reach()])
+        high = low + np.array([0.0, 0.0, 0.06])
+        palm, prot = ex.fk(env.target)
+        if palm[2] < high[2] - 0.005:
+            yield from ex.line(np.array([palm[0], palm[1], max(high[2], E.SAFE_Z if palm[2] < 0.2 else high[2])]), prot, E.RETREAT)
+        yield from ex.move(high, rot)
+        yield from ex.line(low, rot, 0.004)
+        yield from self._flush_motion()
+        yield from self._hold(6)
+        yield from ex.line(high, rot, 0.012)
+        yield from self._flush_motion()
+        _log(f"action {self.steps}: pressed {name} to {1e3 * (top - seat.floor_z):.1f} mm over the floor of {seat_id}")
+
     def _survey(self):
         """Look down over the table for parts the twin does not have (never seen at step 0: hidden behind the
         parked gripper, or lost by the detector), add them and read the goals again. Returns True when the twin
@@ -1031,9 +1112,19 @@ class EngineTwinPlanner:
             occupied, in_tray = None, None
         out = []
         tray_targets = [t for t in self.targets if t.get("seat") == "tray"]
+        delivered = list(self._delivered)
         for t in self.targets:
+            key = (t["kit_id"], t.get("seat") or t.get("on") or "")
+            was_placed = key in delivered
+            if was_placed:
+                delivered.remove(key)
             if not left.get(t["kit_id"]):
-                continue  # no such part on the table any more
+                # No part of that class on the table any more. If we placed it, it is where it belongs (or out
+                # of reach of this check); if we never did, the class was misread somewhere: the goal stays
+                # open while a part of the same family is left (the twin's family rule picks it by size).
+                family = t["kit_id"].split("_")[0]
+                if was_placed or not any(k.split("_")[0] == family for k in left):
+                    continue
             if t.get("seat") == "tray":
                 if in_tray is not None and in_tray >= len(tray_targets):
                     continue
@@ -1109,6 +1200,14 @@ class EngineTwinPlanner:
                     m = {"pos": [float(v) for v in net["pos"]], "axis": [float(v) for v in axis], "state": net["state"],
                          "blob_mm": [0.0, 0.0], "shift_mm": round(1000 * float(np.linalg.norm(np.asarray(net["pos"][:2]) - pos[:2])), 1),
                          "head_from": "network look"}
+            if m is not None and m["state"] == "standing" and name not in self._recentred \
+                    and (m.get("kit_id") or float(m.get("shift_mm") or 0.0) > 10.0):
+                # A bolt on its head seen from off-centre shows part of its shank, not the outline of its
+                # head: only its place is good. Take the place, and look again from straight above it; that
+                # look may change the size.
+                self._recentred.add(name)
+                m.pop("kit_id", None)
+                self._again = name
             if m is not None and m.get("kit_id") and m["kit_id"] != tw.kit_of[name]:
                 if self._resize_part(name, m, obs):
                     self._absent = True  # the twin was rebuilt: the plan starts over on its goals
@@ -1269,7 +1368,10 @@ class EngineTwinPlanner:
             old.task = old.tt.TableTask("twin", "", old.task.parts, ())
             return
         try:
-            self.twin = EngineTwin(est, pr["joint_pos"], float(pr.get("gripper", 1.0)), instruction=self.instruction)
+            new = EngineTwin(est, pr["joint_pos"], float(pr.get("gripper", 1.0)), instruction=self.instruction)
+            if not new.task.goals:  # e.g. the goal's base part is hidden under what we put on it: never step a
+                raise RuntimeError("no goal of the remaining targets can be built")  # twin with no goals
+            self.twin = new
         except Exception as exc:
             _log(f"rebuild failed ({exc!r}); keeping the old twin with no goals")
             old.task = old.tt.TableTask("twin", "", old.task.parts, ())
@@ -1277,6 +1379,7 @@ class EngineTwinPlanner:
         self.twin.env.target = self.q_cmd.copy()
         self.twin.env.q_cmd = self.q_cmd.copy()
         self.parts_done, self.seats_done, self._measured = set(), set(), set()
+        self._pocket_nuts, self._pressed = [], False
         self._describe(f"action {self.steps}: replan {self.replans} in {time.monotonic() - t0:.2f} s")
 
     # ---------------------------------------------------------------- sync

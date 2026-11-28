@@ -31,8 +31,10 @@ import numpy as np
 
 try:  # as package data.expert (the judged image) or with data/ on sys.path (scripts here)
     from . import reach as reachmod
+    from . import staging as stagingmod
 except ImportError:
     import reach as reachmod
+    import staging as stagingmod
 
 STEP_MAX = 0.04  # rad per 50 ms step, under the 0.05 clamp
 FAST = 0.04
@@ -77,7 +79,8 @@ BOX_MARGIN = 0.02  # m inside every plane
 SAFETY_PLANES = ((2, -0.20, 1), (1, 0.45, -1), (1, -0.60, 1), (0, -0.50, 1), (0, 0.95, -1))  # base frame
 J1_RANGE = (math.radians(-258.0 + 3.0), math.radians(-78.0 - 3.0))
 J3_RANGE = (math.radians(-160.0 + 3.0), math.radians(-30.0 - 3.0))
-WASHER_SWEEP = 0.0185  # m, see _finish_grasp
+WASHER_SWEEP = 0.0  # m, see _finish_grasp: was 18.5 mm while the pads pressed the table (swept the washer up); since
+#   the pads stop 1.5 mm over the table (40b8457) the washer stays where it lay: believed vs true height -18.3 -> +0.2 mm
 FLANGE_STEP = 0.022  # m per 50 ms step = 0.44 m/s, under the 0.6 m/s stop with room for servo overshoot
 
 
@@ -313,25 +316,61 @@ class Expert:
         ends crossed the front plane on the way (plane:front stop, random set r1_001 / r1_015 eval 601). Parts and
         table are not checked: free-space transfers only."""
         q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
+        held = self._carried()
         steps = max(2, min(n, int(np.max(np.abs(q1 - q0)) / 0.05) + 2))
         for f in np.linspace(0.0, 1.0, steps)[1:]:
             q = q0 + (q1 - q0) * f
-            if not self.limits_ok(q) or not self._fixture_free(q):
+            if not self.limits_ok(q) or not self._fixture_free(q, held=held):
                 return False
         return True
 
-    def _fixture_free(self, q: np.ndarray, margin: float = 0.003) -> bool:
+    def _carried(self):
+        """(body, qpos address, rotation, offset in the palm frame) of the part in the closed hand, when the model
+        has it as a body (engine, engine twin; not the arm-only twin), else None."""
+        if self.held is None or self.grip > 0.05:
+            return None
+        name = self.held[0]
+        body, adr = getattr(self.env, "part_body", {}).get(name), getattr(self.env, "part_qpos", {}).get(name)
+        if body is None or adr is None:
+            return None
+        r_rel, p_rel = self._held_rel(name)
+        return int(body), int(adr), np.asarray(r_rel, float), np.asarray(p_rel, float)
+
+    def _fixture_free(self, q: np.ndarray, margin: float = 0.003, held=None) -> bool:
+        """At joints q: arm and gripper, and with `held` (from _carried) the part in the hand moved with it, all
+        off the fixture. A long bolt swung into the fixture on a transfer pivots in the fingers (M30x100, 0.7 rad)."""
         d = self.d
         self._sync_scene(d)
         d.qpos[:6] = q
+        if held is not None:
+            body, adr, r_rel, p_rel = held
+            palm, prot = self.fk(q)
+            quat = np.zeros(4)
+            mujoco.mju_mat2Quat(quat, (prot @ r_rel).reshape(-1))
+            d.qpos[adr:adr + 3] = palm + prot @ p_rel
+            d.qpos[adr + 3:adr + 7] = quat
         mujoco.mj_kinematics(self.m, d)
         mujoco.mj_collision(self.m, d)
         self._held_geoms()
         robot = self._arm_geoms() | self._grip_g
+        if not hasattr(self, "_upper_arm"):  # links the hand can fold back onto (not the wrists next to it)
+            names = ("shoulder_collision", "upper_arm_joint_collision", "upper_arm_collision", "forearm_collision")
+            self._upper_arm = {mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in names} - {-1}
         for i in range(d.ncon):
             c = d.contact[i]
             g1, g2 = c.geom1, c.geom2
-            if c.dist >= margin or ((g1 in robot) == (g2 in robot)):
+            if c.dist >= margin:
+                continue
+            h1 = held is not None and self.m.geom_bodyid[g1] == held[0]
+            h2 = held is not None and self.m.geom_bodyid[g2] == held[0]
+            if ((g1 in self._grip_g or h1) and g2 in self._upper_arm) or ((g2 in self._grip_g or h2) and g1 in self._upper_arm):
+                return False  # the hand or the part in it against the robot's own arm (200-355 N, then a speed stop)
+            if h1 != h2:
+                other = g2 if h1 else g1
+                if (self.m.geom(other).name or "").startswith("fixture"):
+                    return False
+                continue
+            if (g1 in robot) == (g2 in robot):
                 continue
             other = g2 if g1 in robot else g1
             if (self.m.geom(other).name or "").startswith("fixture"):
@@ -550,7 +589,7 @@ class Expert:
         p_rel[1] = 0.0  # closing parallel fingers centres the part between them
         part = self.scene.part_spec(name)
         if part.shape == "washer" and abs(float(rot[2, 2])) > 0.7:
-            # A flat washer is swept along the pads as they close: measured 18-19 mm along the approach axis.
+            # A flat washer swept along the pads as they close (washer_sweep; 0 now that the pads stay off the table).
             p_rel[2] += self.p.washer_sweep
         self.held = (name, prot.T @ rot, p_rel)
         self._pending = None
@@ -1092,25 +1131,31 @@ class Expert:
         # fixture wall falls back against it otherwise and stays leaning (seed 107: 'palm up' x60).
         near = self.scene.part_pose(name)[0].copy()
         near[1] = min(near[1], -0.21 - part.length)
-        spot = self.free_spot(near)
         pos, rot = self.scene.part_pose(name)
         pts = self.scene.bolt_points(name)
         low_is_head = pts["head"][2] < pts["tip"][2]
         d_low = abs(part.head_local_x if low_is_head else part.tip_x)  # body origin to the low end
-        targets, centres, ups = [], [], []
-        for tilt in (math.radians(30), math.radians(45)):
-            for a in np.linspace(0, 2 * math.pi, 8, endpoint=False):
-                up = np.array([math.cos(a) * math.cos(tilt), math.sin(a) * math.cos(tilt), math.sin(tilt)])
-                x_new = -up if low_is_head else up  # body +x points at the head
-                targets.append(self._turn(rot[:, 0], x_new) @ rot)
-                centres.append(np.array([spot[0], spot[1], 0.015 + d_low * math.sin(tilt)]))
-                ups.append(up)
-        # A standing bolt falls toward its top end: not onto the fixture to lean again (leaning ones: no gain).
-        away = reachmod.falls_away(self, spot, ups)
-        if any(away) and axis[2] > 0.9:
-            targets = [t for t, k in zip(targets, away) if k]
-            centres = [c for c, k in zip(centres, away) if k]
-        yield from self.place_poses(name, centres, targets, release_dz=0.0, open_width=part.across_flats)
+        standing = axis[2] > 0.9
+
+        def poses(spot):
+            targets, centres, ups = [], [], []
+            for tilt in (math.radians(30), math.radians(45)):
+                for a in np.linspace(0, 2 * math.pi, 8, endpoint=False):
+                    up = np.array([math.cos(a) * math.cos(tilt), math.sin(a) * math.cos(tilt), math.sin(tilt)])
+                    x_new = -up if low_is_head else up  # body +x points at the head
+                    targets.append(self._turn(rot[:, 0], x_new) @ rot)
+                    centres.append(np.array([spot[0], spot[1], 0.015 + d_low * math.sin(tilt)]))
+                    ups.append(up)
+            # A standing bolt falls toward its top end: not onto the fixture to lean again (leaning ones: no gain).
+            away = reachmod.falls_away(self, spot, ups)
+            if any(away) and standing:
+                targets = [t for t, k in zip(targets, away) if k]
+                centres = [c for c, k in zip(centres, away) if k]
+            return centres, targets
+
+        # Task 36: the spot is chosen by testing these TILTED releases (IK + clearance), nearest clear spot first;
+        # free_spot's top-down check alone sent far-out standing bolts (x ~0.89) to spots no tilted release reaches.
+        yield from stagingmod.place_near(self, name, near, poses, release_dz=0.0, open_width=part.across_flats)
 
     def bolt_to_hole(self, goal) -> Iterator[dict]:
         env = self.env
