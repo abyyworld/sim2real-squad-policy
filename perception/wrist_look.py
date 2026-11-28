@@ -174,9 +174,16 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
         d.get("shape") == dims["shape"] or (dims["shape"] in ring and d.get("shape") in ring))]
     reach = max_shift + 0.5 * max([_reach(dims)] + [_reach(d) for _, d in others])
     seen = False
+    import cv2
+
+    img = rgb if rgb.dtype == np.uint8 else np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    value = hsv[..., 2].astype(np.float32)
+    table = float(np.median(value[hsv[..., 1] < 110])) if np.any(hsv[..., 1] < 110) else float(np.median(value))
     for level in (45.0, 30.0):
         cands = []
         for b in _blob_candidates(_mask(rgb, exclude, level)):
+            b["value"], b["table"] = value, table
             dist = float(np.linalg.norm(_plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)).mean(0) - believed))
             if dist < reach:
                 cands.append((dist, b))
@@ -207,6 +214,57 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
     if not seen:
         why.append("no blob near the believed position")
     return None
+
+
+def _end_widths_loose(cam, b: dict, c, major, minor, lo: float, hi: float, z_mid: float) -> tuple[float, float] | None:
+    """Widths across the axis in the end quarters of a lying bolt, from every pixel around the blob that is a
+    little brighter than the table (the dim sloping faces of the head included)."""
+    value, table = b.get("value"), b.get("table")
+    if value is None or table is None:
+        return None
+    u0, u1 = int(b["u"].min()) - 14, int(b["u"].max()) + 15
+    v0, v1 = int(b["v"].min()) - 14, int(b["v"].max()) + 15
+    u0, v0 = max(u0, 0), max(v0, 0)
+    u1, v1 = min(u1, value.shape[1]), min(v1, value.shape[0])
+    vv, uu = np.nonzero(value[v0:v1, u0:u1] > table + 14.0)
+    if len(uu) < 30:
+        return None
+    pts = _plane_points(cam, uu + u0 + 0.5, vv + v0 + 0.5, z_mid)
+    q = (pts - c) @ major
+    qm = (pts - c) @ minor
+    span = hi - lo
+    keep = (q >= lo - 0.004) & (q <= hi + 0.004) & (np.abs(qm) < 0.045)
+    q, qm = q[keep], qm[keep]
+    ends = []
+    for sel in (q < lo + 0.25 * span, q > hi - 0.25 * span):
+        if sel.sum() < 10:
+            return None
+        ends.append(float(np.percentile(qm[sel], 97) - np.percentile(qm[sel], 3)))
+    return ends[0], ends[1]
+
+
+def _stripes(b: dict, q: np.ndarray, lo: float, hi: float) -> tuple[float, float] | None:
+    """How striped the blob's brightness is along its long axis near each end (low end, high end): the mean
+    absolute step between neighbouring ~1.5 mm slices across the axis, over 12-40 % of the length from each
+    end (past the head's own length, inside the thread on the shank side)."""
+    value = b.get("value")
+    if value is None:
+        return None
+    u = np.clip(b["u"].astype(int), 0, value.shape[1] - 1)
+    v = np.clip(b["v"].astype(int), 0, value.shape[0] - 1)
+    val = value[v, u]
+    span = hi - lo
+    out = []
+    for a0, a1 in ((lo + 0.12 * span, lo + 0.40 * span), (hi - 0.40 * span, hi - 0.12 * span)):
+        sel = (q >= a0) & (q <= a1)
+        if sel.sum() < 30:
+            return None
+        bins = np.floor((q[sel] - a0) / 0.0015).astype(int)
+        means = np.array([val[sel][bins == k].mean() for k in range(bins.max() + 1) if np.any(bins == k)])
+        if len(means) < 6:
+            return None
+        out.append(float(np.mean(np.abs(np.diff(means)))))
+    return out[0], out[1]
 
 
 def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid: float, axis_hint, why: list,
@@ -240,7 +298,17 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
         span = hi - lo
         w_lo = float(np.ptp(qm[q < lo + 0.25 * span])) if np.any(q < lo + 0.25 * span) else 0.0
         w_hi = float(np.ptp(qm[q > hi - 0.25 * span])) if np.any(q > hi - 0.25 * span) else 0.0
-        axis = major if w_hi >= w_lo else -major  # tip -> head: the head is the wider end
+        axis = major if w_hi >= w_lo else -major  # tip -> head: the head is the wider end ...
+        out["w_ends"] = [round(1000 * w_lo, 1), round(1000 * w_hi, 1)]
+        if max(w_lo, w_hi) < 1.3 * max(min(w_lo, w_hi), 1e-6):
+            # A lying hex head can show only its top flat (narrower than the shank) when its sloping faces are
+            # dim: measure the two ends again on a looser brightness level around the blob.
+            loose = _end_widths_loose(cam, b, c, major, minor, lo, hi, z_mid)
+            if loose is not None:
+                out["w_ends_loose"] = [round(1000 * loose[0], 1), round(1000 * loose[1], 1)]
+                if max(loose) >= 1.25 * max(min(loose), 1e-6):
+                    w_lo, w_hi = loose
+                    axis = major if w_hi >= w_lo else -major
         if max(w_lo, w_hi) < 1.15 * max(min(w_lo, w_hi), 1e-6):
             out["headless"] = True  # no wider end: the head is hidden or the blob is not a whole bolt
             if axis_hint is not None:
@@ -272,3 +340,47 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
         return None
     out["shift_mm"] = round(1000 * shift, 1)
     return out
+
+
+def survey(rgb: np.ndarray, joint_pos, kits: dict, known_xy: list, exclude: np.ndarray | None = None,
+           inside=None, near: float = 0.05) -> list[dict]:
+    """Parts in this wrist view that are not at one of `known_xy` (table points of the parts already known):
+    every blob is tried as each kit part (`kits`: {kit_id: dims}) and taken as the one it fits best in size and
+    shape (hexagon / ring / long with a head), within 8 %. `inside(xy) -> bool` limits the area (on the table,
+    off the fixture). Returns [{kit_id, pos, axis, state, flat_yaw?, blob_mm}]; a blob that fits nothing is left out."""
+    import cv2
+
+    cam = wrist_camera(joint_pos)
+    if exclude is None:
+        try:
+            from .classical import gripper_mask
+
+            exclude = gripper_mask(rgb.shape[:2])
+        except Exception:
+            exclude = None
+    img = rgb if rgb.dtype == np.uint8 else np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    value = hsv[..., 2].astype(np.float32)
+    table = float(np.median(value[hsv[..., 1] < 110])) if np.any(hsv[..., 1] < 110) else float(np.median(value))
+    found: list[dict] = []
+    taken = [np.asarray(k, float)[:2] for k in known_xy]
+    for level in (45.0, 30.0):
+        for b in _blob_candidates(_mask(rgb, exclude, level)):
+            b["value"], b["table"] = value, table
+            xy = _plane_points(cam, b["u"], b["v"], 0.012).mean(0)
+            if any(np.linalg.norm(xy - t) < near for t in taken) or (inside is not None and not inside(xy)):
+                continue
+            best = None
+            for kid, d in kits.items():
+                m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], _z_mid(d)), d, xy, _z_mid(d), None, [], 0.05)
+                if m is None or not _looks_like(m, d) or (m["state"] == "lying" and m.get("headless")):
+                    continue
+                err = _size_error(m, d)
+                if best is None or err < best[0]:
+                    best = (err, kid, m)
+            if best is not None and best[0] < 0.08:
+                m = best[2]
+                m["kit_id"] = best[1]
+                found.append(m)
+                taken.append(np.asarray(m["pos"][:2], float))
+    return found

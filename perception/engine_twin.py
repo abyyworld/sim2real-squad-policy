@@ -175,6 +175,31 @@ def on_table(p, fixture) -> bool:
     return float(fixture.distance(p.pos[:2])) > 0.0
 
 
+def _size_of(kit_or_seat: str) -> int:
+    import re
+
+    m = re.search(r"_m(\d+)", kit_or_seat or "")
+    return int(m.group(1)) if m else 0
+
+
+def _same_kind(kit_id: str, seat: str, free: list, kit_of: dict) -> str | None:
+    """The free part of `kit_id`'s kind (bolt / nut / washer) nearest to it in size; for a hole or pocket only
+    parts that fit (a bolt or nut no larger than the seat's own size; a washer's bolt size likewise)."""
+    kind, want = str(kit_id).split("_")[0], _size_of(kit_id)
+    limit = _size_of(seat) if seat.startswith(("bore_", "hex_")) else 0
+    cands = []
+    for n in free:
+        k = kit_of[n]
+        if k.split("_")[0] != kind:
+            continue
+        size = _size_of(k)
+        fits = {33: 30, 31: 30, 25: 24, 21: 20, 17: 16, 13: 12}.get(size, size) if kind == "washer" else size
+        if limit and fits > limit:
+            continue
+        cands.append((abs(size - want), n))
+    return min(cands)[1] if cands else None
+
+
 def order_goals(goals: list, shape_of: dict, instruction: str) -> list:
     """Goals in the order the instruction names their part kinds ("... the bolt ..., then ... the nut"):
     ordered tasks count goals in that order, and it costs nothing when the order is free. Goals whose kind
@@ -263,6 +288,7 @@ class EngineTwin:
         # id (the first unused part of that class). `on` likewise: an index, a twin part name, or a kit id.
         self.name_of = name_of
         picked, used = [], {name_of[i] for i in done_parts if i in name_of}  # parts already placed take no goal
+        self.unmatched: list = []  # targets no part on the table could take
         for t in est.targets:
             seat = t.get("seat") or ""
             if seat and seat not in tt.SEATS:
@@ -274,6 +300,14 @@ class EngineTwin:
                 name = next((tp.name for tp in parts if self.kit_of[tp.name] == t["kit_id"] and tp.name not in used),
                             None)
             if name is None:
+                # No part of that class is on the table: the goal's WHERE stands (a seat read from the goal
+                # views carries the class that normally sits there; the part's size may have been read one off),
+                # and WHICH is the unused part of the same kind nearest in size that fits the seat.
+                name = _same_kind(t["kit_id"], seat, [tp.name for tp in parts if tp.name not in used], self.kit_of)
+                if name is not None:
+                    _log(f"goal {t['kit_id']} -> {seat or t.get('on')}: no such part seen; taking {self.kit_of[name]}")
+            if name is None:
+                self.unmatched.append(dict(t))
                 continue
             used.add(name)
             picked.append((name, seat, t))
@@ -498,6 +532,7 @@ class EngineTwinPlanner:
         self.verify = os.environ.get("RC_TWIN_VERIFY", "1") not in ("0", "off", "no")  # look at a pocket after the release
         self._reseats: dict = {}  # seat -> times a part was placed again after the seat check
         self._seat_seen = None
+        self._surveys = 0
         self._absent = False
         # RC_TWIN_LOOK: "auto" looks before every goal except "anywhere in the tray" ones (loose tolerance,
         # not worth the steps), "all" before every goal, "0" never. Default auto; all with RC_MOTION=1, whose
@@ -544,6 +579,10 @@ class EngineTwinPlanner:
             why = "all goals placed in the twin"
             try:
                 self.todo = list(self.twin.task.goals)
+                if self.twin.unmatched and self.look not in ("0", "off", "no") and self._surveys == 0:
+                    self.expert = Expert(self.twin.env, scene=_FedScene(self.twin.env, _Feed([])))
+                    _log(f"action {self.steps}: no part for {[(t['kit_id'], t.get('seat')) for t in self.twin.unmatched]}: survey")
+                    yield from self._checked(self._survey())
                 while self.todo:
                     goal = self.todo[0]
                     feed = _Feed([goal])
@@ -597,6 +636,12 @@ class EngineTwinPlanner:
             _log(f"action {self.steps}: {why}")
             if why.startswith("all goals"):
                 yield from self._hold(self.PARK_STEPS)  # the judge ends the episode here when it agrees
+                if self.look not in ("0", "off", "no"):
+                    try:  # still running: is there a part we never saw? (the step-0 view hides some behind the gripper)
+                        if (yield from self._survey()):
+                            continue
+                    except Exception as exc:
+                        _log(f"action {self.steps}: survey failed ({exc!r})")
             if self.replans >= self.MAX_REPLANS or self.steps + self.offset > self.LAST_REPLAN_STEP:  # judge steps
                 break
             self.replans += 1
@@ -851,6 +896,96 @@ class EngineTwinPlanner:
             yield from ex.line(np.array([palm[0], palm[1], palm[2] - drop]), rot, 0.012)
             yield from self._flush_motion()
 
+    def _survey(self):
+        """Look down over the table for parts the twin does not have (never seen at step 0: hidden behind the
+        parked gripper, or lost by the detector), add them and read the goals again. Returns True when the twin
+        was rebuilt with at least one goal to do. One survey per plan."""
+        import data.expert as E
+        from perception.fk import wrist_camera
+
+        if self._surveys >= 2:
+            return False
+        self._surveys += 1
+        ex, env = self.expert, self.twin.env
+        try:
+            yield from ex.gripper(1.0, 4)
+            centre = np.array([0.67, -0.28])  # the middle of the table area in front of the fixture
+            grid = np.array([[x, y, 0.01] for x in np.arange(0.45, 0.91, 0.05) for y in np.arange(-0.50, -0.04, 0.05)])
+            best = None
+            for yaw in (0.0, math.pi / 2, math.pi, -math.pi / 2):  # the hand heading whose view holds most of it
+                rot = E._top_down(yaw)
+                z = ex.reachable_z(centre, rot)
+                if z is None:
+                    continue
+                q = next((q for q in (ex.ik(np.array([centre[0], centre[1], z]), rot, sd) for sd in ex._seeds())
+                          if q is not None), None)
+                if q is None:
+                    continue
+                uv, ok = wrist_camera(q).project(grid)
+                seen = int(np.sum(ok & (uv[:, 1] < 215)))  # the fingers fill the bottom of the picture
+                if best is None or seen > best[0]:
+                    best = (seen, np.array([centre[0], centre[1], z]), rot)
+            if best is None:
+                return False
+            palm, prot = ex.fk(env.target)
+            if palm[2] < E.SAFE_Z - 0.01:
+                yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+            yield from ex.move(best[1], best[2])
+            yield from self._flush_motion()
+        except Exception as exc:
+            _log(f"action {self.steps}: survey skipped ({exc!r})")
+            return False
+        self._absent = False
+        yield (LOOK, ("survey",))
+        return self._absent
+
+    def _look_survey(self, obs: dict) -> None:
+        try:
+            from perception.estimator import decode_image
+            from perception.scene import PartEstimate
+            from perception.wrist_look import survey
+
+            tw, env = self.twin, self.twin.env
+            kits = {k: dict(shape=v.shape, across_flats=v.across_flats, thickness=v.thickness, length=v.length,
+                            head_height=v.head_height, outer_diameter=getattr(v, "outer_diameter", 0.0))
+                    for k, v in tw.tt.KIT.items()}
+            known = [env.part_pose(tp.name)[0][:2] for tp in tw.task.parts]
+            inside = lambda xy: (0.40 < xy[0] < 0.95 and -0.58 < xy[1] < 0.40  # noqa: E731
+                                 and tw.fixture.distance(xy) > 0.01)
+            new = survey(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], kits, known, inside=inside)
+            if not new:
+                _log(f"action {self.steps}: survey: nothing new on the table")
+                return
+            est = truth_estimate(env)
+            names = [tp.name for tp in tw.task.parts]
+            done = tuple(i for i, n in enumerate(names) if n in self.parts_done)
+            for m in new:
+                p = PartEstimate(m["kit_id"], list(m["pos"]), list(m["axis"]), m["state"], 0.8, {})
+                if "flat_yaw" in m:
+                    p.yaw = float(m["flat_yaw"])
+                est.parts.append(p)
+            targets = [t for t in self._retarget(est.parts)
+                       if t.get("part_index") not in done and not (t.get("seat") in self.seats_done and not t.get("on"))]
+            _log(f"action {self.steps}: survey: new {[(m['kit_id'], m['state']) for m in new]}; goals now "
+                 f"{[(t['kit_id'], t.get('seat') or 'on ' + str(t.get('on'))) for t in targets]}")
+            if not targets:
+                return
+            est.targets = targets
+            twin = EngineTwin(est, env.data.qpos[:6].copy(), float(obs["proprio"].get("gripper", 1.0)),
+                              instruction=self.instruction, done_parts=done)
+            if not twin.task.goals:
+                return
+            twin.env.target = self.q_cmd.copy()
+            twin.env.q_cmd = self.q_cmd.copy()
+            self.twin = twin
+            self.todo = list(twin.task.goals)
+            self.parts_done = {twin.name_of[i] for i in done if i in twin.name_of}
+            self._measured = {n for n, e in twin.est_parts.items() if any(e is q for q in est.parts[len(names):])}
+            self._absent = True
+            self._describe(f"action {self.steps}: survey: twin rebuilt")
+        except Exception as exc:
+            _log(f"action {self.steps}: survey failed ({exc!r})")
+
     def _go_home(self):
         """Put down what is in the hand, open, rise straight up, and return to the step-0 pose (the view the
         estimator is built for)."""
@@ -907,6 +1042,30 @@ class EngineTwinPlanner:
             out.append({k: v for k, v in t.items() if k not in ("part_index", "on_index")})  # indices were the first estimate's
         return out
 
+    def _net_look(self, obs: dict, kit_id: str, xy) -> dict | None:
+        """The keypoint network's reading of the part nearest `xy` in this wrist frame (perception/net_post.py
+        look), when the policy runs the network detector: {pos, state, axis, conf} or None. A second opinion
+        for what the blob look cannot tell (a lying bolt's head end) or did not find."""
+        try:
+            est = None
+            for mod in ("policy.sources", "submission.policy.sources"):
+                try:
+                    est = getattr(__import__(mod, fromlist=["_ESTIMATOR"]), "_ESTIMATOR", None)
+                    break
+                except ImportError:
+                    continue
+            if est is None or not hasattr(est, "model"):
+                return None
+            from perception.estimator import decode_image
+            from perception.net_post import look
+
+            found = look(est, decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"],
+                         hint_xy=[float(xy[0]), float(xy[1])], kit_id=kit_id)
+            return found[0] if found else None
+        except Exception as exc:
+            _log(f"action {self.steps}: network look failed ({exc!r})")
+            return None
+
     def _look_part(self, obs: dict, name: str) -> None:
         """Re-measure one part in the wrist view the arm is in now and move it in the twin."""
         t0 = time.monotonic()
@@ -936,6 +1095,20 @@ class EngineTwinPlanner:
                              dims, pos[:2], state, axis_hint=R[:, 0], why=why, kits=kits,
                              max_shift=(0.5 * (part.length + part.head_height) + 0.03 if part.shape == "bolt" else 0.07)
                              if wide else 0.035)
+            net = self._net_look(obs, tw.kit_of[name], pos[:2]) if (m is None or part.shape == "bolt") else None
+            if net is not None:
+                n_axis = np.asarray(net.get("axis") or [0.0, 0.0, 0.0], float)
+                n_conf = float(net.get("conf") or 0.0)
+                if m is not None and m["state"] == "lying" and n_conf >= 0.6 and np.linalg.norm(n_axis[:2]) > 0.5 \
+                        and float(np.asarray(m["axis"][:2]) @ n_axis[:2]) < 0.0:
+                    m["axis"] = [-m["axis"][0], -m["axis"][1], 0.0]  # the head is at the other end
+                    m["head_from"] = "network"
+                elif m is None and n_conf >= 0.5 and net.get("state") in ("lying", "flat", "standing", "on_edge") \
+                        and np.linalg.norm(np.asarray(net["pos"][:2]) - pos[:2]) < 0.08:
+                    axis = n_axis if np.linalg.norm(n_axis) > 0.5 else np.asarray(R[:, 0] if part.shape == "bolt" else [0, 0, 1.0])
+                    m = {"pos": [float(v) for v in net["pos"]], "axis": [float(v) for v in axis], "state": net["state"],
+                         "blob_mm": [0.0, 0.0], "shift_mm": round(1000 * float(np.linalg.norm(np.asarray(net["pos"][:2]) - pos[:2])), 1),
+                         "head_from": "network look"}
             if m is not None and m.get("kit_id") and m["kit_id"] != tw.kit_of[name]:
                 if self._resize_part(name, m, obs):
                     self._absent = True  # the twin was rebuilt: the plan starts over on its goals
@@ -963,6 +1136,8 @@ class EngineTwinPlanner:
             tw.move_part(name, new_pos, quat)
             self._measured.add(name)
             turn = f", flats turned {math.degrees(p.yaw - math.atan2(R[1, 0], R[0, 0])):+.0f} deg" if "flat_yaw" in m else ""
+            if m.get("head_from"):
+                turn += f" ({m['head_from']})"
             _log(f"action {self.steps}: look at {name}: {m['state']}, moved {m['shift_mm']} mm in the twin{turn} "
                  f"(blob {m['blob_mm']} mm) in {time.monotonic() - t0:.2f} s")
         except Exception as exc:
@@ -1161,6 +1336,8 @@ class EngineTwinPlanner:
             what, self._waiting = self._waiting[1], False
             if what is None:
                 self._relook(obs)
+            elif isinstance(what, tuple) and what[0] == "survey":
+                self._look_survey(obs)
             elif isinstance(what, tuple):
                 self._look_seat(obs, what[1], what[2])
             else:

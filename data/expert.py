@@ -308,12 +308,15 @@ class Expert:
         yield from self.move_q(goal, speed)
 
     def path_clear(self, q0: np.ndarray, q1: np.ndarray, n: int = 24) -> bool:
-        """The straight joint-space path q0 -> q1 keeps the arm and gripper off the fixture (parts and table are
-        not checked: free-space transfers only)."""
+        """The straight joint-space path q0 -> q1 keeps the arm and gripper off the fixture and every joint inside
+        the safety box (planes, J1/J3) all the way, not only at its ends: a stand-up transfer that was legal at both
+        ends crossed the front plane on the way (plane:front stop, random set r1_001 / r1_015 eval 601). Parts and
+        table are not checked: free-space transfers only."""
         q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
         steps = max(2, min(n, int(np.max(np.abs(q1 - q0)) / 0.05) + 2))
         for f in np.linspace(0.0, 1.0, steps)[1:]:
-            if not self._fixture_free(q0 + (q1 - q0) * f):
+            q = q0 + (q1 - q0) * f
+            if not self.limits_ok(q) or not self._fixture_free(q):
                 return False
         return True
 

@@ -53,16 +53,22 @@ def decode_image(b64: str) -> np.ndarray:
     return np.asarray(Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB"), np.float32) / 255.0
 
 
-def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tuple]], joint_pos) -> SceneEstimate:
+def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tuple]], joint_pos,
+                          real: bool = False) -> SceneEstimate:
     """The geometry half, testable without the network: per-view detections [(channel, u, v, score)] of
-    the scene and of the goal views -> SceneEstimate."""
+    the scene and of the goal views -> SceneEstimate. `real` (perception/real_mode.py, off unless RC_REAL_MODE):
+    the real-arm final's fixture is fixed at its nominal pose, so use it and the nominal side cameras (no PnP)."""
     wrist = wrist_camera(joint_pos)
-    fx = fixture_from_wrist(dets.get("wrist", []), wrist)
-    if fx is None or fx.get("points", 0) < MIN_WRIST_FIXTURE_POINTS:
-        fx = dict(FIXTURE_NOMINAL)
-    cams = {"wrist": wrist}
-    for v in ("left", "right"):
-        cams[v], _ = calibrate_from_fixture(NOMINAL_SIDE[v], dets.get(v, []), fx)
+    if real:
+        fx = {**FIXTURE_NOMINAL, "real_mode": True}
+        cams = {"wrist": wrist, "left": NOMINAL_SIDE["left"], "right": NOMINAL_SIDE["right"]}
+    else:
+        fx = fixture_from_wrist(dets.get("wrist", []), wrist)
+        if fx is None or fx.get("points", 0) < MIN_WRIST_FIXTURE_POINTS:
+            fx = dict(FIXTURE_NOMINAL)
+        cams = {"wrist": wrist}
+        for v in ("left", "right"):
+            cams[v], _ = calibrate_from_fixture(NOMINAL_SIDE[v], dets.get(v, []), fx)
     if not fx.get("nominal"):
         fx = fit_fixture_views({k: dets[k] for k in dets if k in cams}, cams, init=fx) or fx
     parts = parts_from_wrist(dets, cams)
@@ -71,6 +77,16 @@ def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tu
     return SceneEstimate(fx, parts, seat_positions(fx),
                          {k: {"pos": c.pos.tolist(), "R": c.R.tolist(), "fovy": c.fovy} for k, c in cams.items()},
                          targets)
+
+
+def _real(images: dict, obs: dict | None = None) -> bool:
+    """Real-arm mode for this observation (perception/real_mode.py); always False unless RC_REAL_MODE is set."""
+    if (os.environ.get("RC_REAL_MODE") or "off").strip().lower() == "off":
+        return False
+    from .real_mode import decide
+
+    obs = obs or {}
+    return decide(images, (obs.get("proprio") or {}).get("joint_pos"), obs.get("episode_id"))
 
 
 class Estimator:
@@ -111,13 +127,15 @@ class Estimator:
         found = self.detect(imgs)
         dets = {k[2:]: v for k, v in found.items() if k.startswith("s/")}
         gdets = {k[2:]: v for k, v in found.items() if k.startswith("g/")}
+        real = _real({k[2:]: v for k, v in imgs.items() if k.startswith("s/")}, obs)
         if os.environ.get("RC_NET_REFINE", "1") != "0":
             # multi-view class vote + virtual wrist detections: without it v3 misses every wrist-hidden part
             # and adds 2-3 spurious parts per episode (goal-kit id 99.2% public / 98.6% eval with it)
             from .net_post import refine
 
-            dets = refine(dets, obs["proprio"]["joint_pos"], min_votes=float(os.environ.get("RC_NET_MIN_VOTES", "0.8")))
-        return scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"])
+            dets = refine(dets, obs["proprio"]["joint_pos"], min_votes=float(os.environ.get("RC_NET_MIN_VOTES", "0.8")),
+                          real=real)
+        return scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"], real=real)
 
 
 _EST: Estimator | None = None
@@ -139,7 +157,7 @@ def estimate_classical(obs: dict) -> SceneEstimate:
         boxes = get()  # None (classical classes only) if its weights or ultralytics are missing
     dets, gdets, info = detect(imgs, goal, obs["proprio"]["joint_pos"], NOMINAL_SIDE, box_detector=boxes,
                                instruction=str(obs.get("instruction") or ""))
-    return refine_scene(scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"]), info)
+    return refine_scene(scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"], real=_real(imgs, obs)), info)
 
 
 def estimate(obs: dict) -> SceneEstimate:

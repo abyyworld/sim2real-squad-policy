@@ -510,6 +510,7 @@ class TwinPlanner:
             self._look_after_lay_down()
             self._look_after_lay_nut()
         self._estimate = getattr(est, "estimate_again", None)  # sources: the policy's own estimate, for a rescan
+        self._net = getattr(est, "estimator", None)  # the loaded keypoint network, None with the classical detector
         self._q_home = np.asarray(p["joint_pos"], float).copy()  # the start view the estimator is built for
         self._redo_goals: list | None = None
         self._verdict: str | None = None
@@ -1111,6 +1112,53 @@ class TwinPlanner:
             _log(f"look at {name} skipped ({exc!r})")
             return False
 
+    def _net_look(self, rgb, q, name: str) -> bool:
+        """The close look with the keypoint network (perception/net_post.look), when the policy runs one: used
+        when the blob-size test does not find the part (a bolt still leaning is a 50 x 26 mm blob, "not a 60 mm
+        bolt": every leaning M16 was lost there, task 32 TXN1 / TXNET). It keeps our class (a close-up cannot
+        tell sizes) and gives the pose the part rests in now. True when the scene was updated.
+        RC_TWIN_NET_LOOK=0 turns it off."""
+        if self._net is None or os.environ.get("RC_TWIN_NET_LOOK", "1") == "0":
+            return False
+        try:
+            from .net_post import look as net_look
+
+            part, pos, R = self.scene._parts[name]
+            hint = [float(pos[0]), float(pos[1])]
+            got = net_look(self._net, rgb, q, hint_xy=hint, kit_id=part.part_id, max_dist=0.08) or \
+                net_look(self._net, rgb, q, hint_xy=hint, kit_id=part.part_id, max_dist=0.15)
+            if not got:
+                _log(f"look at {name}: the network does not see it within 15 cm either")
+                return False
+            g = got[0]
+            new_pos, state = np.asarray(g["pos"], float), str(g.get("state") or "")
+            axis = np.asarray(g.get("axis") or [0.0, 0.0, 0.0], float)
+            if part.shape == "bolt":
+                if state == "lying":
+                    axis = np.array([axis[0], axis[1], 0.0])
+                    if np.linalg.norm(axis) < 1e-6:
+                        axis = np.array([R[0, 0], R[1, 0], 0.0])  # heading unknown: keep the believed one
+                elif state == "standing":
+                    axis = np.array([0.0, 0.0, -1.0 if R[2, 0] <= 0 else 1.0])
+                elif np.linalg.norm(axis) < 1e-6:
+                    axis = R[:, 0]
+                rot = part_rotation(part.part_id, axis if np.linalg.norm(axis) > 1e-6 else R[:, 0])
+            elif state == "on_edge" and np.linalg.norm(axis[:2]) > 1e-6:
+                rot = part_rotation(part.part_id, np.array([axis[0], axis[1], 0.0]))
+            elif state == "flat" and abs(R[2, 2]) <= 0.7:
+                rot = np.eye(3)  # was on edge, lies flat now; its turn about the vertical is not known
+            else:
+                rot = R  # flat as believed: keep the turn about the vertical (the network does not give it)
+            moved = 1e3 * float(np.linalg.norm(new_pos[:2] - pos[:2]))
+            self.scene._parts[name] = (part, new_pos, rot)
+            self._look_ok = True
+            _log(f"look at {name}: network: {state}, moved {moved:.1f} mm (seen as {g.get('seen_as')}, conf {g.get('conf', 0):.2f})")
+            self.looks.append(f"{name}: net {moved:.1f} mm")
+            return True
+        except Exception as exc:
+            _log(f"look at {name}: network look failed ({exc!r})")
+            return False
+
     def _look_part(self, obs: dict, name: str) -> None:
         """Re-measure one part in the wrist view the arm is in now (perception/wrist_look.py) and move it in the scene."""
         try:
@@ -1125,6 +1173,8 @@ class TwinPlanner:
             why: list = []
             rgb, q = decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"]
             m = measure_part(rgb, q, part.part_id, dims, pos[:2], state, axis_hint=R[:, 0], why=why)
+            if m is None and self._net_look(rgb, q, name):
+                return  # the keypoint network found it (it also reads a bolt that is still leaning)
             if m is None and part.shape == "bolt" and abs(R[2, 0]) > 0.3:
                 # Believed leaning or standing and not found there: it fell. It then lies along its old
                 # heading, its middle about half a length from where it stood: search there, both ways.

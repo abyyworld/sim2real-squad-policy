@@ -622,6 +622,7 @@ class EstimatePlanner:
         _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
              f"parts {parts}, targets {scene.targets}"[:900])
         scene.estimate_again = estimate_scene  # the arm twin re-estimates from the start view to redo unfinished goals
+        scene.estimator = _ESTIMATOR  # the keypoint network when it is the detector (the twin's close look uses it)
         try:
             from perception.twin import TwinPlanner
         except ImportError as exc:
