@@ -131,7 +131,13 @@ class Session:
     def reply(self, step: int, joint_pos: np.ndarray, obs: dict[str, Any] | None = None) -> dict[str, Any]:
         if obs is not None and step > self.latest[0]:
             with self.cond:
-                self.latest = (step, {**obs, "_target": (self.q_cmd + self.carry).tolist()})
+                # The target the planner must continue from: what we have commanded, plus what the guard
+                # deferred, plus every action it has already produced that is still waiting in the queue
+                # (a slow planner step is sent one tick late; leaving it out made the expert redo it).
+                target = self.q_cmd + self.carry
+                for a in self.queue:
+                    target = target + np.asarray(a["values"], float)
+                self.latest = (step, {**obs, "_target": target.tolist()})
                 self.cond.notify_all()
         if step in self.replies:  # the same request again: same answer, same target
             before, reply = self.replies[step]
@@ -169,6 +175,10 @@ class Session:
                     self.grip = grip
                     out.append({"type": "joint_delta", "values": [float(v) for v in safe], "gripper": grip})
                     self.q_cmd = self.q_cmd + safe
+                if self.latest[0] == step:
+                    # bug A (run #113): the snapshot above was taken before this pop, so a closed-loop
+                    # planner would plan from a target missing these actions and send them twice
+                    self.latest = (step, {**self.latest[1], "_target": (self.q_cmd + self.carry).tolist()})
                 self.cond.notify_all()
             if not out:
                 reply = _hold(self.grip)
@@ -229,3 +239,18 @@ class Sim2RealPolicy(Policy):
                     del self.sessions[old.episode_id]
                 s = self.sessions[episode_id] = Session(episode_id, obs, self.mode, self.config)
             return s
+
+
+# ---------------------------------------------------------------------------------------- engine twin
+# Appended by perception/build_twin.py (task 18): every observation handed to a closed-loop planner says how
+# many planner actions the arm had applied when it was taken (holds are steps the planner never produced).
+_reply_before_stamp = Session.reply
+
+
+def _reply_stamped(self, step, joint_pos, obs=None):
+    if obs is not None and "_applied" not in obs:
+        obs["_applied"] = self.sent
+    return _reply_before_stamp(self, step, joint_pos, obs)
+
+
+Session.reply = _reply_stamped

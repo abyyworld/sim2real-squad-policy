@@ -90,3 +90,27 @@ def decode(logits: torch.Tensor, threshold: float = 0.3, max_per_channel: int = 
                 found.append((ch, (cx + 0.5) * stride - 0.5, (cy + 0.5) * stride - 0.5, float(scores[k])))
         out.append(found)
     return out
+
+
+def filter_detections(found: list[tuple], threshold: float = 0.3, xclass_px: float = 0.0) -> list[tuple]:
+    """Post-filter one image's peaks [(channel, u, v, score)].
+
+    threshold: drop peaks below this score. xclass_px > 0: cross-class suppression for PART channels: where
+    peaks of the same keypoint name (centre, head, face_a, ...) from different part classes lie within
+    xclass_px of each other, keep only the highest-scoring one (similar-looking sizes fire in each other's
+    class channels; the geometry needs one class per spot)."""
+    from .schema import CHANNELS
+
+    kept = [f for f in found if f[3] >= threshold]
+    if xclass_px <= 0:
+        return kept
+    fixed = [f for f in kept if CHANNELS[f[0]][0] in ("fixture", "robot")]
+    parts = sorted((f for f in kept if CHANNELS[f[0]][0] not in ("fixture", "robot")), key=lambda f: -f[3])
+    out: list[tuple] = []
+    for f in parts:
+        name = CHANNELS[f[0]][1]
+        if any(CHANNELS[g[0]][1] == name and CHANNELS[g[0]][0] != CHANNELS[f[0]][0]
+               and (g[1] - f[1]) ** 2 + (g[2] - f[2]) ** 2 <= xclass_px ** 2 for g in out):
+            continue
+        out.append(f)
+    return fixed + out

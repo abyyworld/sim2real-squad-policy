@@ -184,6 +184,10 @@ def part_rotation(kit_id: str, axis, keypoints: dict | None = None) -> np.ndarra
     keypoints = keypoints or {}
     if "flat" in keypoints and "centre" in keypoints:
         xdir = np.asarray(keypoints["flat"], float) - np.asarray(keypoints["centre"], float)
+    elif abs(a[2]) < 0.7:
+        # on edge: the nut rests on one of its flats, and a flat's normal is body x (mod 60 deg), so body x is
+        # vertical. (A horizontal default would be 30 deg off: the worst case for the hex pocket.)
+        xdir = np.array([0.0, 0.0, 1.0])
     else:
         xdir = np.array([1.0, 0.0, 0.0])
     xdir = xdir - a * (a @ xdir)
@@ -373,6 +377,30 @@ def _expert_class():
     return Expert
 
 
+def _log(msg: str) -> None:
+    print(f"[sim2real] twin: {msg}", flush=True)
+
+
+class _Feed:
+    """Goals handed to Expert.actions() one at a time: asking for the next one means the last is finished."""
+
+    def __init__(self, goals) -> None:
+        self.goals, self.index, self.finished = list(goals), -1, False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.index += 1
+        if self.index >= len(self.goals):
+            self.finished = True
+            raise StopIteration
+        return self.goals[self.index]
+
+
+LOOK = "LOOK"
+
+
 class TwinPlanner:
     """Expert on the twin, closed loop: each chunk starts from the newest measured joints and gripper."""
 
@@ -391,7 +419,15 @@ class TwinPlanner:
         self.expert = _expert_class()(self.env, scene=self.scene, trust_planned_grasp=True)
         if os.environ.get("RC_TWIN_MEASURE_GRASP", "1") == "1":
             self._measure_grasps()
-        self.gen = self.expert.actions()
+        # RC_TWIN_LOOK: auto (default) = a close wrist look at the part before every goal except a plain
+        # "into the tray" one, and after every lay-down; all = before every goal; 0 = never.
+        self.look = os.environ.get("RC_TWIN_LOOK", "auto").lower()
+        self._goals = list(self.scene.goals)
+        self._pending_look: str | None = None
+        self.looks: list[str] = []
+        if self.look not in ("0", "off", "no"):
+            self._look_after_lay_down()
+        self.gen = self._run()
         self.done = False
         self._last_grip = float(p.get("gripper", 1.0))
 
@@ -414,14 +450,144 @@ class TwinPlanner:
 
         ex.gripper = gripper
 
+    # ------------------------------------------------------------------ goals, one at a time, with looks
+    def _run(self):
+        ex = self.expert
+        for goal in self._goals:
+            feed = _Feed([goal])
+            self.scene.goals = feed
+            if self._wants_look(goal) and (yield from self._to_look(goal.part)):
+                yield (LOOK, goal.part)
+            gen = ex.actions()
+            while True:
+                a = next(gen)
+                if feed.finished:
+                    break
+                yield a
+        while True:  # park: hold still so the parts settle and the success hold completes
+            yield {"values": [0.0] * 6, "gripper": ex.grip}
+
+    def _wants_look(self, goal) -> bool:
+        if self.look in ("0", "off", "no"):
+            return False
+        if self.look == "all" or not (goal.seat == "tray" and not goal.pose):
+            return True
+        part = self.scene.part_spec(goal.part)
+        _, R = self.scene.part_pose(goal.part)
+        resting = abs(R[2, 0]) < 0.3 if part.shape == "bolt" else abs(R[2, 2]) > 0.7
+        same = sum(1 for n in self.scene.part_names() if self.scene.part_spec(n).part_id == part.part_id)
+        return not resting or same > 1
+
+    def _look_after_lay_down(self) -> None:
+        ex = self.expert
+        orig = ex.lay_down
+
+        def lay_down(name, *args, **kwargs):
+            yield from orig(name, *args, **kwargs)
+            if (yield from self._to_look(name)):
+                yield (LOOK, name)
+
+        ex.lay_down = lay_down
+
+    def _to_look(self, name: str):
+        """Bring the wrist camera straight over the part at the transfer height, hand already turned for the
+        grasp (as perception/engine_twin.py does). False, with no actions, for a leaning bolt (its step-0
+        pose stands) or a spot the arm cannot reach."""
+        ex, env = self.expert, self.env
+        try:
+            from .fk import wrist_camera
+
+            E = sys.modules[type(ex).__module__]
+            part = self.scene.part_spec(name)
+            pos, R = self.scene.part_pose(name)
+            if pos[2] > 0.08:
+                return False
+            if part.shape == "bolt":
+                ax = R[:, 0]
+                if 0.3 < abs(ax[2]) < 0.95:
+                    return False
+                yaw = math.atan2(ax[1], ax[0]) + math.pi / 2 if abs(ax[2]) <= 0.3 else 0.0
+            else:
+                nrm = R[:, 2]
+                yaw = math.atan2(R[1, 0], R[0, 0]) if abs(nrm[2]) > 0.7 else math.atan2(nrm[1], nrm[0]) + math.pi / 2
+            rot = E._top_down(ex._yaw_near(yaw))
+            z = ex.reachable_z(pos[:2], rot)
+            if z is None:
+                return False
+            q1 = next((q for q in (ex.ik(np.array([pos[0], pos[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
+            if q1 is None:
+                return False
+            off = wrist_camera(q1).pos[:2] - pos[:2]  # camera relative to the palm, for this hand heading
+            target = None
+            for frac in (1.0, 0.6, 0.0):
+                xy = pos[:2] - frac * off
+                zz = ex.reachable_z(xy, rot)
+                if zz is not None:
+                    target = np.array([xy[0], xy[1], zz])
+                    break
+            if target is None:
+                return False
+            palm, prot = ex.fk(env.target)
+            if palm[2] < E.SAFE_Z - 0.01:
+                yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+            yield from ex.move(target, rot)
+            yield from ex.settle()
+            return True
+        except Exception as exc:
+            _log(f"look at {name} skipped ({exc!r})")
+            return False
+
+    def _look_part(self, obs: dict, name: str) -> None:
+        """Re-measure one part in the wrist view the arm is in now (perception/wrist_look.py) and move it in the scene."""
+        try:
+            from .estimator import decode_image
+            from .wrist_look import measure_part
+
+            part, pos, R = self.scene._parts[name]
+            flat = part.shape != "bolt" and abs(R[2, 2]) > 0.7
+            state = ("lying" if abs(R[2, 0]) <= 0.3 else "standing") if part.shape == "bolt" else ("flat" if flat else "on_edge")
+            dims = dict(shape=part.shape, across_flats=part.across_flats, thickness=part.thickness, length=part.length,
+                        head_height=part.head_height, outer_diameter=part.outer_diameter)
+            why: list = []
+            m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], part.part_id, dims,
+                             pos[:2], state, axis_hint=R[:, 0], why=why)
+            if m is None:
+                _log(f"look at {name}: kept the estimate ({'; '.join(map(str, why[-2:]))})")
+                self.looks.append(f"{name}: kept")
+                return
+            new_pos = np.asarray(m["pos"], float)
+            if part.shape == "bolt" or m["state"] == "on_edge":
+                rot = part_rotation(part.part_id, m["axis"])
+            else:
+                yaw = math.atan2(R[1, 0], R[0, 0])
+                if "flat_yaw" in m:  # the hexagon's flats, modulo 60 degrees: the turn nearest the believed yaw
+                    step = math.pi / 3
+                    yaw += (m["flat_yaw"] - yaw + step / 2) % step - step / 2
+                c, s_ = math.cos(yaw), math.sin(yaw)
+                rot = np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+            self.scene._parts[name] = (part, new_pos, rot)
+            _log(f"look at {name}: {m['state']}, moved {m.get('shift_mm')} mm")
+            self.looks.append(f"{name}: {m.get('shift_mm')} mm")
+        except Exception as exc:
+            _log(f"look at {name} failed ({exc!r}); kept the estimate")
+
     def produce(self, n: int, obs: dict | None = None) -> list[dict]:
         if obs is not None:
             self.env.sync(obs["proprio"]["joint_pos"], float(obs["proprio"].get("gripper", self.env.grip)))
             if obs.get("_target") is not None:  # what the policy really commanded (after its safety guard)
                 self.env.target = np.asarray(obs["_target"], float).copy()
+            if self._pending_look is not None:
+                self._look_part(obs, self._pending_look)
+                self._pending_look = None
         out = []
-        for _ in range(n):
+        while len(out) < n:
             a = next(self.gen)
+            if isinstance(a, tuple):  # (LOOK, part): needs the image of an observation with no newer action
+                if obs is not None and not out:
+                    self._look_part(obs, a[1])
+                    continue
+                self._pending_look = a[1]
+                break
             a = {"values": [float(v) for v in a["values"]], "gripper": float(a["gripper"])}
             self._track_release(a["gripper"])
             if a["gripper"] < self.env.grip - 1e-6 and self.env.grip_floor == 0.0:

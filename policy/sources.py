@@ -332,8 +332,46 @@ def estimate_scene(obs: dict[str, Any]):
             from perception.estimator import estimate_classical
         except ImportError as exc:
             raise RuntimeError(f"perception.estimator is not importable: {exc}") from exc
-        return estimate_classical(obs)
-    return None if _ESTIMATOR is None else _ESTIMATOR.estimate(obs)
+        return with_text_goals(estimate_classical(obs), obs)
+    return None if _ESTIMATOR is None else with_text_goals(_ESTIMATOR.estimate(obs), obs)
+
+
+def text_targets(parts: list, instruction: str | None) -> list[dict]:
+    """Task 22: goals from the instruction text (perception/goals_text.py, 330/330 exact on all phrasings) ->
+    targets [{kit_id, seat, conf}] in the order the text names them. [] when the text names nothing usable."""
+    import re
+
+    from perception.goals_text import Part, goals_from_text
+
+    found = []
+    for i, p in enumerate(parts):
+        m = re.match(r"(bolt|nut|washer)_m(\d+)", str(p.kit_id))
+        if m:
+            found.append(Part(str(i), m.group(1), int(m.group(2)), tuple(np.asarray(p.pos, float)[:2])))
+    out = []
+    for g in goals_from_text(instruction or "", found):
+        if g.seat:  # washer-on-bolt (seat "", on=<bolt>) has no seat the twin can plan for yet
+            out.append({"kit_id": parts[int(g.part)].kit_id, "seat": g.seat, "conf": 1.0, "source": "text",
+                        "pose": g.pose})
+    return out
+
+
+def with_text_goals(scene, obs: dict[str, Any]):
+    """The goal images add spurious (part, tray) goals that broke every two-part hidden family (b2650b6), while the
+    templated instruction is exact. Text goals win whenever they parse; the goal-image targets stay the fallback.
+    RC_TEXT_GOALS=0 turns this off."""
+    if scene is None or os.environ.get("RC_TEXT_GOALS", "1") == "0":
+        return scene
+    try:
+        text = text_targets(scene.parts, obs.get("instruction"))
+    except Exception as exc:  # never lose the episode over the parser
+        _log(f"text goals failed ({exc!r}); keeping the goal-image targets")
+        return scene
+    if text:
+        _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
+             f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
+        scene.targets = text
+    return scene
 
 
 class EstimatePlanner:
@@ -488,3 +526,28 @@ class SmolVLAPlanner:
             self.target = self.target + delta
             out.append({"values": delta.tolist(), "gripper": float(np.clip(row[6] / 0.8, 0.0, 1.0))})
         return out
+
+
+# ---------------------------------------------------------------------------------------- engine twin
+# Appended by perception/build_twin.py (task 18): estimate mode -> EngineTwinPlanner (the organisers' engine,
+# vendored as rc_twin_engine, rebuilt from the scene estimate) unless RC_TWIN / policy.json "twin" says "arm".
+_start_before_twin = EstimatePlanner.start.__func__
+
+
+def _twin_start(cls, obs: dict[str, Any], config: dict) -> Planner:
+    if (os.environ.get("RC_TWIN") or str((config or {}).get("twin") or "") or "engine").lower() != "engine":
+        return _start_before_twin(cls, obs, config)
+    t0 = time.monotonic()
+    scene = estimate_scene(obs)
+    if scene is None:
+        return HoldPlanner()
+    _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
+         f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
+    try:
+        from perception.engine_twin import EngineTwinPlanner
+    except ImportError as exc:
+        raise RuntimeError(f"perception.engine_twin is not importable: {exc}") from exc
+    return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
+
+
+EstimatePlanner.start = classmethod(_twin_start)

@@ -19,7 +19,10 @@ Interface for tasks 05 and 09:
 
 from __future__ import annotations
 
+import json
 import math
+import os
+from dataclasses import dataclass
 from typing import Iterator
 
 import mujoco
@@ -56,6 +59,8 @@ GRIP_STEPS = 14  # steps for the gripper to close or open
 SAFE_Z = 0.34  # transfer height for the palm site (world z): fixture top is 0.115, a held part hangs ~0.17 below
 CONTACT_LAG = 0.012  # rad: tracking error on a slow descent that means the hand is pressing on something
 SETTLE_TOL = 0.008  # rad: joint tracking error that counts as arrived
+APPROACH_DZ = 0.08  # m: hover above a grasp before the slow descent (sweep, task 20)
+DROP_DZ = 0.02  # m: tray release above the part's resting height (sweep, task 20)
 OPEN, CLOSED = 1.0, 0.0
 
 # The UR12e safety configuration the engine enforces (contestants/SAFETY.md): any violation is a protective stop
@@ -91,8 +96,54 @@ def _wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
+
+
+@dataclass
+class ExpertParams:
+    """Every tunable number of the expert, for the task-20 sweep. Defaults reproduce the module constants.
+    Override with a dict, a JSON file path, or the RC_EXPERT_PARAMS env var (JSON text or a path)."""
+
+    joint_speed: float = FAST  # rad/step, joint-space moves
+    slow_joint_speed: float = SLOW  # rad/step, joint moves that replace a blocked descent
+    lift_speed: float = LIFT  # m/step lifting a held part
+    retreat_speed: float = RETREAT  # m/step free-space vertical moves
+    approach_speed: float = 0.015  # m/step down to the slow zone above a grasp / placement
+    near_speed: float = 0.006  # m/step inside the slow zone, and for the gentle lift start
+    approach_slow_zone: float = 0.03  # m above the target where the slow descent starts
+    gentle_lift: float = 0.04  # m lifted at near_speed before speeding up
+    transit_z: float = SAFE_Z  # m, palm height for transfers (capped by reach)
+    flange_step: float = FLANGE_STEP  # m per 50 ms step (0.44 m/s; stop at 0.6 m/s)
+    settle_tol: float = SETTLE_TOL  # rad tracking error that counts as arrived
+    contact_lag: float = CONTACT_LAG  # rad lag that stops a slow descent
+    grasp_raise: float = GRASP_RAISE  # m above the part centre for grasps
+    grip_steps: int = GRIP_STEPS  # gripper wait floor (gated on measured opening)
+    washer_sweep: float = WASHER_SWEEP  # m, trust mode in-hand offset of a flat washer
+    box_margin: float = BOX_MARGIN  # m inside the safety planes
+    pre_place_offset: float = 0.07  # m above a placement where the slow descent starts
+    release_tray: float = DROP_DZ  # m above the resting height when dropping into the tray
+    approach_dz: float = APPROACH_DZ  # m above a grasp where the descent starts
+    release_pocket: float = 0.004  # m between a nut's bottom and the pocket's top face at release
+    release_hole: tuple = (0.006, 0.014, 0.022, 0.03, 0.04)  # m above seated, lowest clear one wins
+    release_standing: tuple = (0.004, 0.01, 0.018, 0.026, 0.034)  # m, standing bolt in the tray
+
+    @classmethod
+    def load(cls, src=None) -> "ExpertParams":
+        if isinstance(src, ExpertParams):
+            return src
+        if src is None:
+            src = os.environ.get("RC_EXPERT_PARAMS") or None
+        if isinstance(src, str):
+            src = json.loads(open(src).read() if os.path.exists(src) else src)
+        p = cls()
+        for k, v in (src or {}).items():
+            if not hasattr(p, k):
+                raise KeyError(f"unknown expert parameter {k!r}")
+            setattr(p, k, tuple(v) if isinstance(v, list) else type(getattr(p, k))(v))
+        return p
+
+
 class Expert:
-    def __init__(self, env, scene=None, trust_planned_grasp: bool = False) -> None:
+    def __init__(self, env, scene=None, trust_planned_grasp: bool = False, params=None) -> None:
         """`env` gives the arm (model, target, joint state); `scene` the parts and seats (default: the
         engine's true state). Task 09's estimate plugs in as `scene`. With `trust_planned_grasp`, placing
         assumes the part sits in the hand where the grasp was planned (the estimate path, where the part
@@ -105,6 +156,7 @@ class Expert:
         self.env = env
         self.scene = scene if scene is not None else PrivilegedScene(env)
         self.trust_planned_grasp = trust_planned_grasp
+        self.p = ExpertParams.load(params)  # tunables (task 20 sweep): defaults = the constants above
         self.held: tuple[str, np.ndarray, np.ndarray] | None = None  # part, rotation and offset in the palm frame
         self.m = env.model
         self.d = mujoco.MjData(self.m)
@@ -139,7 +191,7 @@ class Expert:
         for axis, bound, sign in SAFETY_PLANES:
             v = pts[:, axis]
             worst = float(v.min() if sign > 0 else v.max())
-            if sign * (worst - bound) < BOX_MARGIN:
+            if sign * (worst - bound) < self.p.box_margin:
                 return False
         return True
 
@@ -167,23 +219,26 @@ class Expert:
     # ------------------------------------------------------------ primitives
 
     def _emit(self, delta: np.ndarray, grip: float) -> Iterator[dict]:
-        """One commanded step, split into several when it would move the flange faster than FLANGE_STEP."""
+        """One commanded step, split into several when it would move the flange faster than self.p.flange_step."""
         delta = np.asarray(delta, dtype=float)
         # If the arm has fallen far behind its target (blocked, or a dropped load), pull the target back to
         # where the arm is first: otherwise the servo snaps to catch up, faster than the 0.6 m/s stop allows.
+        # If the arm has fallen behind its target, hold (zero steps) until it catches up; only if it stays stuck
+        # (blocked by contact) pull the target back to it. Moving on while it lags makes the servo sprint to catch
+        # up, past the 0.6 m/s stop.
         q_act = self.env.data.qpos[:6]
-        if np.linalg.norm(self.flange(self.env.target) - self.flange(q_act)) > 2 * FLANGE_STEP:
+        if np.linalg.norm(self.flange(self.env.target) - self.flange(q_act)) > 2 * self.p.flange_step:
             self.log.append(self.snapshot())
             yield {"values": [float(v) for v in np.clip(q_act - self.env.target, -0.05, 0.05)], "gripper": float(grip)}
         n = 1
         if np.any(delta):
             q0 = self.env.target
-            n = max(1, int(math.ceil(np.linalg.norm(self.flange(q0 + delta) - self.flange(q0)) / FLANGE_STEP)))
+            n = max(1, int(math.ceil(np.linalg.norm(self.flange(q0 + delta) - self.flange(q0)) / self.p.flange_step)))
         for _ in range(n):
             self.log.append(self.snapshot())
             yield {"values": [float(v) for v in delta / n], "gripper": float(grip)}
 
-    def move(self, pos: np.ndarray, rot: np.ndarray, speed: float = FAST) -> Iterator[dict]:
+    def move(self, pos: np.ndarray, rot: np.ndarray, speed: float | None = None) -> Iterator[dict]:
         """Joint-space move of the palm site to (pos, rot), all joints arriving together."""
         start = self.env.target.copy()
         goal = self.ik(pos, rot, start)
@@ -199,18 +254,19 @@ class Expert:
         """Come down fast to 3 cm above `pos`, then slowly the rest of the way (stopping on contact
         unless the pads must reach the table anyway, as for a thin washer)."""
         p0, _ = self.fk(self.env.target)
-        mid = pos + (p0 - pos) * min(1.0, 0.03 / max(1e-6, float(np.linalg.norm(p0 - pos))))
-        yield from self.line(mid, rot, 0.015)
-        yield from self.line(pos, rot, 0.006, stop_on_contact=contact_stop)
+        mid = pos + (p0 - pos) * min(1.0, self.p.approach_slow_zone / max(1e-6, float(np.linalg.norm(p0 - pos))))
+        yield from self.line(mid, rot, self.p.approach_speed)
+        yield from self.line(pos, rot, self.p.near_speed, stop_on_contact=contact_stop)
 
     def lift(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
         """Lift a just-grasped part: the first 4 cm gently (a thin washer slips otherwise), then briskly."""
         p0, _ = self.fk(self.env.target)
-        yield from self.line(np.array([xy[0], xy[1], p0[2] + 0.04]), rot, 0.006)
-        yield from self.line(np.array([xy[0], xy[1], self.reachable_z(xy, rot) or p0[2] + 0.04]), rot, LIFT)
+        yield from self.line(np.array([xy[0], xy[1], p0[2] + self.p.gentle_lift]), rot, self.p.near_speed)
+        yield from self.line(np.array([xy[0], xy[1], self.reachable_z(xy, rot) or p0[2] + 0.04]), rot, self.p.lift_speed)
 
-    def move_q(self, goal: np.ndarray, speed: float = FAST) -> Iterator[dict]:
+    def move_q(self, goal: np.ndarray, speed: float | None = None) -> Iterator[dict]:
         """Joint-space move to a given joint configuration, all joints arriving together."""
+        speed = self.p.joint_speed if speed is None else speed
         start = self.env.target.copy()
         span = np.asarray(goal) - start
         for f in _ramp(float(np.max(np.abs(span))), speed):
@@ -230,11 +286,16 @@ class Expert:
                     q_end = self.ik(pos, rot, seed)
                     if q_end is not None:
                         self.mark(f"line -> joint move at {np.round(way, 3).tolist()}")
-                        yield from self.move_q(q_end, SLOW if stop_on_contact else FAST)
+                        yield from self.move_q(q_end, self.p.slow_joint_speed if stop_on_contact else self.p.joint_speed)
                         return
                 raise RuntimeError(f"IK failed on line at {np.round(way, 3)}")
-            yield from self._emit(np.clip(q - self.env.target, -STEP_MAX, STEP_MAX), self.grip)
-            if stop_on_contact and np.max(np.abs(self.env.data.qpos[:6] - self.env.target)) > CONTACT_LAG:
+            # Arrive at every waypoint (split, never clip): a clipped step leaves the target behind the line,
+            # and chasing the next waypoint from there cuts a joint-space chord that sags below it.
+            step = q - self.env.target
+            k = max(1, int(math.ceil(float(np.max(np.abs(step))) / STEP_MAX)))
+            for _ in range(k):
+                yield from self._emit(step / k, self.grip)
+            if stop_on_contact and np.max(np.abs(self.env.data.qpos[:6] - self.env.target)) > self.p.contact_lag:
                 self.mark("contact stop")
                 yield from self._emit(self.env.data.qpos[:6] - self.env.target, self.grip)  # back off to where it is
                 return
@@ -242,7 +303,7 @@ class Expert:
     def settle(self, max_steps: int = 25) -> Iterator[dict]:
         """Hold still until the servo catches up with the commanded target."""
         for _ in range(max_steps):
-            if np.max(np.abs(self.env.data.qpos[:6] - self.env.target)) < SETTLE_TOL:
+            if np.max(np.abs(self.env.data.qpos[:6] - self.env.target)) < self.p.settle_tol:
                 return
             yield from self._emit(np.zeros(6), self.grip)
 
@@ -265,10 +326,11 @@ class Expert:
         q = float(e.data.qpos[e.grip_qadr])
         return float(np.clip((q - e.grip_closed_q) / (e.grip_open_q - e.grip_closed_q), 0.0, 1.0))
 
-    def gripper(self, value: float, steps: int = GRIP_STEPS) -> Iterator[dict]:
+    def gripper(self, value: float, steps: int | None = None) -> Iterator[dict]:
         """Command the gripper and wait until the measured opening stops changing (closed on the part,
         or reached the target), with `steps` as a floor of 4 and a cap of steps + 8."""
         yield from self.settle()
+        steps = self.p.grip_steps if steps is None else steps
         self.grip = value
         last, still = self.gripper_opening(), 0
         for i in range(steps + 8):
@@ -328,7 +390,7 @@ class Expert:
         part = self.scene.part_spec(name)
         if part.shape == "washer" and abs(float(rot[2, 2])) > 0.7:
             # A flat washer is swept along the pads as they close: measured 18-19 mm along the approach axis.
-            p_rel[2] += WASHER_SWEEP
+            p_rel[2] += self.p.washer_sweep
         self.held = (name, prot.T @ rot, p_rel)
         self._pending = None
 
@@ -340,18 +402,63 @@ class Expert:
         pos, rot = self.scene.part_pose(name)
         return prot.T @ rot, prot.T @ (pos - palm)
 
+    def fixture_clear(self, q: np.ndarray, margin: float = 0.006) -> bool:
+        """At joint config q (gripper as it is now), no gripper geom within `margin` of the fixture."""
+        d = self.d
+        d.qpos[:] = self.env.data.qpos
+        d.qpos[:6] = q
+        mujoco.mj_kinematics(self.m, d)
+        mujoco.mj_collision(self.m, d)
+        self._held_geoms()
+        for i in range(d.ncon):
+            c = d.contact[i]
+            g1, g2 = c.geom1, c.geom2
+            if (g1 in self._grip_g) == (g2 in self._grip_g) or c.dist >= margin:
+                continue
+            other = g2 if g1 in self._grip_g else g1
+            if self.m.geom(other).name.startswith("fixture"):
+                return False
+        return True
+
+    def clear_yaw(self, xy: np.ndarray, palm_z: float, yaw: float, step: float | None) -> float:
+        """For a part that can be gripped at yaw + k*step (washer: any, nut: 60 deg), the candidate nearest `yaw`
+        whose open fingers clear the fixture at the grasp and 6 cm above it. step None: yaw as given."""
+        if step is None:
+            return yaw
+        ks = [0]
+        for k in range(1, int(round(math.pi / step)) + 1):
+            ks += [k, -k]
+        for k in ks:
+            cand = self._yaw_near(yaw + k * step)
+            rot = _top_down(cand)
+            ok = True
+            for z in (palm_z, palm_z + 0.06):
+                q = self.ik(np.array([xy[0], xy[1], z]), rot, self.env.target)
+                if q is None or not self.fixture_clear(q):
+                    ok = False
+                    break
+            if ok:
+                return cand
+        return yaw
+
     def pick(self, name: str) -> Iterator[dict]:
         g, yaw = self.grasp_point(name)
         yaw = self._yaw_near(yaw)
         rot = _top_down(yaw)
         part = self.scene.part_spec(name)
         # Pad centre at the part's centre height, but keep the pads a few mm off the table.
-        pad_z = max(float(g[2]) + GRASP_RAISE, 0.006 if part.shape != "bolt" else 0.008)
+        pad_z = max(float(g[2]) + self.p.grasp_raise, 0.006 if part.shape != "bolt" else 0.008)
         grip_w = part.diameter if part.shape == "bolt" else part_width(part)
-        palm_z = grasp_palm_z(float(g[2]), grip_w, 0.006 if part.shape != "bolt" else 0.008)
-        above = np.array([g[0], g[1], palm_z + 0.08])
+        palm_z = grasp_palm_z(float(g[2]), grip_w, 0.006 if part.shape != "bolt" else 0.008, self.p.grasp_raise)
+        step = {"washer": math.radians(15), "nut": math.pi / 3}.get(part.shape)
+        rot = _top_down(self.clear_yaw(g, palm_z, yaw, step))
+        above = np.array([g[0], g[1], palm_z + self.p.approach_dz])
         yield from self.gripper(OPEN, 4)
-        yield from self.move(above, rot)
+        # Rise, travel at transfer height, come straight down: a direct joint move can sweep through the fixture.
+        z_high = self.reachable_z(g, rot) or above[2]
+        yield from self.rise()
+        yield from self.move(np.array([g[0], g[1], max(z_high, above[2])]), rot)
+        yield from self.line(above, rot, self.p.retreat_speed)
         yield from self.approach(np.array([g[0], g[1], palm_z]), rot, contact_stop=part.thickness > 0.008 or part.shape == "bolt")
         self._record_grasp(name, np.array([g[0], g[1], palm_z]), rot)
         yield from self.gripper(CLOSED)
@@ -370,15 +477,15 @@ class Expert:
         axis_yaw_now = math.atan2(rot[1, 0], rot[0, 0])
         yaw = self._yaw_near(palm_yaw_now + _wrap(target_axis_yaw - axis_yaw_now))
         rot_t = _top_down(yaw)
-        drop_z = float(target_pos[2]) + 0.02  # release a little above the resting height
+        drop_z = float(target_pos[2]) + self.p.release_tray  # release a little above the resting height
         palm_target = np.array([target_pos[0], target_pos[1], drop_z]) - rot_t @ rel
         palm_target[2] = drop_z - (rot_t @ rel)[2]
         over = palm_target.copy()
-        over[2] = SAFE_Z
+        over[2] = self.p.transit_z
         yield from self.move(over, rot_t)
         yield from self.approach(palm_target, rot_t)
         yield from self.gripper(OPEN)
-        yield from self.line(over, rot_t, RETREAT)
+        yield from self.line(over, rot_t, self.p.retreat_speed)
 
     # ------------------------------------------------------------ 6-D placing (holes, pockets)
 
@@ -425,34 +532,45 @@ class Expert:
         return float(np.clip((width + 0.03) / 0.134, 0.25, 1.0))
 
     def reachable_z(self, xy: np.ndarray, rot: np.ndarray) -> float:
-        """The highest transfer height (SAFE_Z down to 0.22 m) the palm can reach over `xy` with `rot`."""
-        for z in (SAFE_Z, 0.31, 0.28, 0.25, 0.22, 0.19):
+        """The highest transfer height (self.p.transit_z down to 0.22 m) the palm can reach over `xy` with `rot`."""
+        for z in (self.p.transit_z, 0.31, 0.28, 0.25, 0.22, 0.19):
             for seed in self._seeds():
                 if self.ik(np.array([xy[0], xy[1], z]), rot, seed) is not None:
                     return z
         return None
 
     def pick_at(self, point: np.ndarray, yaw: float, width: float, min_pad_z: float = 0.008,
-                name: str | None = None, raise_: float | None = None) -> Iterator[dict]:
+                name: str | None = None, raise_: float | None = None,
+                yaw_step: float | None = None) -> Iterator[dict]:
         """Top-down grasp with the pad centre at `point`, fingers opening along `yaw`."""
         self.mark(f"pick {np.round(point, 3).tolist()}")
         rot = _top_down(self._yaw_near(yaw))
-        pad_z = max(float(point[2]) + GRASP_RAISE, min_pad_z)
-        palm_z = grasp_palm_z(float(point[2]), width, min_pad_z, raise_)
-        above = np.array([point[0], point[1], palm_z + 0.08])
-        z_high = self.reachable_z(point, rot)
-        if z_high is None:  # out of reach with this finger heading: the opposite heading grips the same
-            rot = _top_down(self._yaw_near(yaw) + math.pi)
-            z_high = self.reachable_z(point, rot) or 0.19
+        pad_z = max(float(point[2]) + self.p.grasp_raise, min_pad_z)
+        palm_z = grasp_palm_z(float(point[2]), width, min_pad_z, self.p.grasp_raise if raise_ is None else raise_)
+        if yaw_step is not None:
+            yaw = self.clear_yaw(point, palm_z, yaw, yaw_step)
+            rot = _top_down(self._yaw_near(yaw))
+        above = np.array([point[0], point[1], palm_z + self.p.approach_dz])
+        # A two-finger grasp works the same at yaw + 180 deg: take the heading whose hover, grasp and transit
+        # poses all have a safe IK solution (near the robot base or the box edges one of them often doesn't).
+        z_high = None
+        for cand in (rot, _top_down(self._yaw_near(yaw) + math.pi)):
+            zc = self.reachable_z(point, cand)
+            reach = all(any(self.ik(np.array([point[0], point[1], z]), cand, sd) is not None for sd in self._seeds())
+                        for z in (palm_z, palm_z + self.p.approach_dz))
+            if zc is not None and reach:
+                rot, z_high = cand, zc
+                break
+            if z_high is None and zc is not None:
+                rot, z_high = cand, zc
+        z_high = z_high or 0.19
         high = np.array([point[0], point[1], z_high])
         thin = float(point[2]) <= 0.006  # a washer flat on the table: open fully so the pads sweep in from above it
         yield from self.gripper(OPEN if thin else self.open_for(width), 4)
         # Rise first (straight up), turn and travel at transfer height, then come straight down.
-        palm, prot = self.fk(self.env.target)
-        if palm[2] < SAFE_Z - 0.01:
-            yield from self.line(np.array([palm[0], palm[1], SAFE_Z]), prot, RETREAT)
+        yield from self.rise()
         yield from self.move(high, rot)
-        yield from self.line(above, rot, RETREAT)
+        yield from self.line(above, rot, self.p.retreat_speed)
         yield from self.approach(np.array([point[0], point[1], palm_z]), rot, contact_stop=float(point[2]) > 0.006)
         self._record_grasp(name, np.array([point[0], point[1], palm_z]), rot)
         yield from self.gripper(CLOSED)
@@ -506,7 +624,7 @@ class Expert:
                 if not self.arm_clear(q, grip_margin=-0.004):
                     no(f"release hits {self.clash}")
                     continue
-                pre = pp + np.array([0.0, 0.0, 0.07])
+                pre = pp + np.array([0.0, 0.0, self.p.pre_place_offset])
                 q_pre = self.ik(pre, rp, q)
                 if q_pre is None:
                     no("ik approach")
@@ -516,7 +634,7 @@ class Expert:
                     continue
                 # A transfer pose above it, on the same IK branch, as high as reachable.
                 q_high = high = None
-                for z in (SAFE_Z, 0.30, 0.26, 0.22):
+                for z in (self.p.transit_z, 0.30, 0.26, 0.22):
                     if z <= pre[2]:
                         break
                     h = np.array([pre[0], pre[1], z])
@@ -528,17 +646,39 @@ class Expert:
                     q_high, high = q_pre, pre
                 cost = float(np.sum(np.abs(q_high - env.target)))
                 if best is None or cost < best[0]:
-                    best = (cost, pp, rp, pre, high, q_high, dz)
+                    best = (cost, pp, rp, pre, high, q_high, dz, q, q_pre)
         if best is None:
             raise RuntimeError(f"no collision-free placement for {name} {why}")
-        _, pp, rp, pre, high, q_high, _dz = best
+        _, pp, rp, pre, high, q_high, _dz, q_rel, q_pre = best
         yield from self.move_q(q_high)
-        yield from self.line(pre, rp, 0.012)
-        yield from self.line(pp, rp, 0.004)
+        # The search validated q_pre and q_rel on one IK branch; if a straight segment can't be solved on the
+        # way, go to those configurations in joint space rather than give up.
+        yield from self._line_or(pre, rp, 0.012, q_pre)
+        yield from self._line_or(pp, rp, 0.004, q_rel)
         yield from self.settle(40)
         yield from self.gripper(self.open_for(open_width))
-        yield from self.line(pre, rp, 0.012)
-        yield from self.line(high, rp, RETREAT)
+        yield from self._line_or(pre, rp, 0.012, q_pre)
+        yield from self._line_or(high, rp, self.p.retreat_speed, q_high)
+
+    def rise(self) -> Iterator[dict]:
+        """Go straight up from where the hand is, keeping its orientation, as high as that orientation reaches
+        (a sideways palm after a hole placement can't go all the way to transit height). Never fails."""
+        palm, prot = self.fk(self.env.target)
+        z = self.reachable_z(palm, prot)
+        if z is None or z < palm[2] + 0.01:
+            return
+        try:
+            yield from self.line(np.array([palm[0], palm[1], z]), prot, self.p.retreat_speed)
+        except RuntimeError:
+            self.mark("rise cut short")
+
+    def _line_or(self, pos: np.ndarray, rot: np.ndarray, speed_m: float, q_known: np.ndarray) -> Iterator[dict]:
+        """A straight line to (pos, rot), or a slow joint move to the already-validated q_known if it fails."""
+        try:
+            yield from self.line(pos, rot, speed_m)
+        except RuntimeError:
+            self.mark("line failed -> joint move to validated pose")
+            yield from self.move_q(q_known, self.p.slow_joint_speed)
 
     def _seeds(self) -> list[np.ndarray]:
         q = self.env.target.copy()
@@ -622,7 +762,7 @@ class Expert:
             base = self._quat_mat(quat)
             targets = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)]
             try:
-                yield from self.place_pose(name, pos, targets, release_dz=[0.006, 0.014, 0.022, 0.03, 0.04],
+                yield from self.place_pose(name, pos, targets, release_dz=list(self.p.release_hole),
                                            open_width=part.across_flats)
                 return
             except RuntimeError:
@@ -644,15 +784,44 @@ class Expert:
         yield from self.place_pose(name, np.array([spot[0], spot[1], part.lying_radius]), targets,
                                    release_dz=[0.01, 0.02], open_width=part.across_flats)
 
+    def lay_nut_flat(self, name: str) -> Iterator[dict]:
+        """An on-edge nut rests on a flat, so a side grip closes on two CORNERS and it rolls ~30 deg onto two
+        flats in transit (trust mode then misses the pocket). Side-grip it, tilt its face normal 40-65 deg above
+        horizontal, set its lowest corner 1.2 cm over a free spot and open: it falls flat for a normal flat pick."""
+        part = self.scene.part_spec(name)
+        pos, rot = self.scene.part_pose(name)
+        normal = rot[:, 2]
+        span = part.across_flats * 2 / math.sqrt(3.0)  # across corners
+        yield from self.pick_at(pos, math.atan2(normal[1], normal[0]) + math.pi / 2, span, name=name)
+        spot = self.free_spot(pos)
+        _, rot = self.scene.part_pose(name)
+        rho, half = part.across_flats / math.sqrt(3.0), 0.5 * part.thickness
+        targets, centres = [], []
+        for e in map(math.radians, (50.0, 65.0, 40.0)):
+            z = 0.012 + rho * math.cos(e) + half * math.sin(e)  # lowest corner 1.2 cm over the table
+            for a in np.linspace(0, 2 * math.pi, 12, endpoint=False):
+                n = np.array([math.cos(a) * math.cos(e), math.sin(a) * math.cos(e), math.sin(e)])
+                targets.append(self._turn(rot[:, 2], n) @ rot)
+                centres.append(np.array([spot[0], spot[1], z]))
+        self.mark(f"lay flat {name}")
+        yield from self.place_poses(name, centres, targets, release_dz=0.0, open_width=span)
+
     def flat_to_seat(self, goal) -> Iterator[dict]:
         """A nut or washer: into a hex pocket, flat over a hole, or dropped over a standing bolt's tip."""
         name = goal.part
         part = self.scene.part_spec(name)
+        for _ in range(2):  # an on-edge nut is laid flat first (a drop can land on edge again: one more try)
+            # M24 (36 AF) only: it rolls ~30 deg off a corner grip; M30/M36 barely roll and laying them costs time
+            if part.shape != "nut" or part.across_flats > 0.04 or abs(float(self.scene.part_pose(name)[1][2, 2])) > 0.7:
+                break
+            yield from self.lay_nut_flat(name)
+            yield from self.rest(name)
         pos, rot = self.scene.part_pose(name)
         normal = rot[:, 2]  # nut and washer faces are normal to body z
         width = part_width(part)
         if abs(normal[2]) > 0.7:  # flat: a nut's fingers go on two opposite flats (body x + k*60 deg)
-            yield from self.pick_at(pos, math.atan2(rot[1, 0], rot[0, 0]), width, min_pad_z=0.006, name=name)
+            yield from self.pick_at(pos, math.atan2(rot[1, 0], rot[0, 0]), width, min_pad_z=0.006, name=name,
+                                    yaw_step=math.pi / 3 if part.shape == "nut" else math.radians(15))
         else:  # on edge: fingers across its sides (not its faces), so turning the palm sideways lays it flat
             span = part.across_flats * 2 / math.sqrt(3.0) if part.shape == "nut" else width
             yield from self.pick_at(pos, math.atan2(normal[1], normal[0]) + math.pi / 2, span, name=name)
@@ -669,7 +838,7 @@ class Expert:
         else:
             seat = self.scene.seat(goal.seat)
             if seat.kind == "hex_pocket":  # nut bottom 4 mm over the top face, flats lined up: it drops in
-                dz = [seat.top_z + half + 0.004 - float(tpos[2])]
+                dz = [seat.top_z + half + self.p.release_pocket - float(tpos[2])]
             else:  # flat on the top face over a hole
                 dz = [0.003, 0.008]
         yield from self.place_pose(name, tpos, targets, release_dz=dz, open_width=width)
@@ -686,8 +855,22 @@ class Expert:
         yield from self.pick_at(grip, math.atan2(axis[1], axis[0]) + math.pi / 2, part.diameter * 1.5, name=name)
         pos, quat = self.scene.seated_pose(goal)
         base = self._quat_mat(quat)
-        targets = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)]
-        yield from self.place_pose(name, pos, targets, release_dz=[0.004, 0.01, 0.018, 0.026, 0.034],
+        upright = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 24, endpoint=False)]
+        try:
+            yield from self.place_pose(name, pos, upright, release_dz=list(self.p.release_standing),
+                                       open_width=part.diameter * 1.5)
+            return
+        except RuntimeError:
+            pass
+        # No clear upright release: let go tilted up to 15 deg (under its tip-over angle), it settles on its head.
+        tilted = []
+        for tilt in (math.radians(8), math.radians(15)):
+            for d in np.linspace(0, 2 * math.pi, 8, endpoint=False):
+                axis = np.array([math.cos(d), math.sin(d), 0.0])
+                k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+                r_tilt = np.eye(3) + math.sin(tilt) * k + (1 - math.cos(tilt)) * k @ k
+                tilted += [r_tilt @ self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 6, endpoint=False)]
+        yield from self.place_pose(name, pos, tilted, release_dz=list(self.p.release_standing),
                                    open_width=part.diameter * 1.5)
 
     # ------------------------------------------------------------ tasks

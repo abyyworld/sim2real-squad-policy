@@ -47,6 +47,9 @@ LOOK_UV = (320.0, 165.0)  # where the part should land in the wrist image for th
 LOOK_Z = (0.30, 0.27, 0.33, 0.24)  # palm heights tried for the look (world z; table top 0)
 SEARCH_R = 0.07  # m: the re-perceived part must be this close to where we expected it
 FRESH_TOL = 0.02  # rad: the look observation must show the arm at the look pose
+# The blob-end midpoint of a lying bolt sits this far towards its head (the head's top edge reaches past its
+# end face in a near-vertical view): engine looks, M16 +2.9 mm median (n=10, in-run), M16/M24/M30 +1..+5 static.
+BOLT_ALONG_BIAS = float(os.environ.get("RC_GRASP_BOLT_BIAS_MM", "3.0")) / 1000.0
 DEBUG = os.environ.get("RC_GRASP_DEBUG", "0") == "1"
 DEBUG_DIR = os.environ.get("RC_GRASP_DEBUG_DIR", "")
 
@@ -166,7 +169,7 @@ def _bolt_pose(cam, f: dict, kit_id: str, old_axis=None) -> dict:
         ax = -ax  # keep the head where the first estimate had it
     # The body origin is the middle of the bolt's full length: the midpoint of the blob's ends (the blob
     # centroid leans ~1 cm towards the wider head, enough to put the pads on the head's end face).
-    mid = 0.5 * (a + b)
+    mid = 0.5 * (a + b) - ax * BOLT_ALONG_BIAS
     return {"axis": ax, "pos": np.array([mid[0], mid[1], zl]), "pose_err": errs}
 
 
@@ -208,6 +211,9 @@ def make_retry_expert(base=None):
             self.empty_below = empty_below
             self.retries: dict[str, int] = {}
             self.misses: list[dict] = []  # every miss seen, for logs and the bench
+            self.checks: list[dict] = []  # RC_GRASP_DEBUG: palm (FK of measured joints) at every check
+            self._plan = None  # the pad point of the grasp in progress (debug)
+            self.look_steps: list = []  # observation steps the looks were taken at (bench: truth there)
             self._grasp: str | None = None  # the part being picked between the close and the lift check
 
         # ---- measured state
@@ -222,6 +228,13 @@ def make_retry_expert(base=None):
             name = self._grasp
             yield BARRIER  # the next action is computed from an observation after the close / lift
             g = self.measured_gripper()
+            obs = self.observe() or {}
+            if DEBUG and obs.get("proprio"):
+                palm, prot = self.fk(np.asarray(obs["proprio"]["joint_pos"], float))
+                self.checks.append({"part": name, "stage": stage, "step": obs.get("step"), "gripper": g,
+                                    "palm": [round(float(x), 4) for x in palm],
+                                    "open_dir": [round(float(x), 3) for x in prot[:, 1]],
+                                    "planned": None if self._plan is None else [round(float(x), 4) for x in self._plan]})
             if DEBUG:
                 _log(f"check {stage} {name}: gripper {g}, step {(self.observe() or {}).get('step')}")
             if name is None or g is None or g >= self.empty_below:
@@ -276,6 +289,7 @@ def make_retry_expert(base=None):
             while True:
                 pos0, rot0 = self.scene.part_pose(name)
                 self._grasp = name
+                self._plan = point
                 try:
                     yield from super().pick_at(point, yaw, width, min_pad_z, name, raise_)
                     return
@@ -377,6 +391,7 @@ def make_retry_expert(base=None):
                     return None
                 q_obs = np.asarray(obs["proprio"]["joint_pos"], float)
                 if np.max(np.abs(q_obs - self.env.target)) < FRESH_TOL:
+                    self.look_steps.append(obs.get("step"))
                     return reperceive_part(obs, part.part_id, near, radius=radius,
                                            old_axis=rot[:, 0] if part.shape == "bolt" else None)
                 yield from self._emit(np.zeros(6), self.grip)
@@ -420,6 +435,8 @@ def make_retry_expert(base=None):
                 self.misses[-1]["refound_mm"] = None if seen is None else round(
                     1000 * float(np.linalg.norm(np.asarray(seen["pos"])[:2] - pos[:2])), 1)
                 self.misses[-1]["upright"] = bool(seen and seen.get("upright"))
+                self.misses[-1]["look_step"] = self.look_steps[-1] if self.look_steps else None
+                self.misses[-1]["seen"] = None if seen is None else [round(float(x), 4) for x in seen["pos"]]
             if seen is None:
                 _log(f"{name}: not re-found near {np.round(pos, 3).tolist()}; grasping the old estimate again")
                 return

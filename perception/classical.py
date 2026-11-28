@@ -366,8 +366,28 @@ def blob_features(b: dict, cam: Camera) -> dict:
             "fill": b["area"] * px * px / max(length * width, 1e-9),
             "dia": math.sqrt(4 * b["filled"] / math.pi) * px * 1000, "hole_dia": math.sqrt(4 * hole_px / math.pi) * px * 1000,
             "circ": 4 * math.pi * b["filled"] / max(perim * perim, 1e-6), "bright": b.get("bright", 0.0), "tex": b.get("tex", 0.0),
+            "pix": b["pix"], "major_xy": (float(major[0]), float(major[1])), "minor_len": float(np.ptp(qm) + px) * 1000,
             "uv": (uc, vc), "head_uv": head, "tip_uv": tip, "head_conf": float(abs(wa - wb) / max(wa + wb, 1e-6)), "dv": b["dv"], "dv_max": b["dv_max"], "sat": b["sat"],
             "touch": b["touch"], "area": b["area"]}
+
+
+def top_height(pix: np.ndarray, cam: Camera, xy, z_max: float = 0.16) -> float:
+    """How high a part standing at table position xy reaches, from its blob in a calibrated view: the
+    highest point (x, y, z) whose projection the blob covers, along the image direction of the vertical.
+    pix: the blob's (row, col) pixels."""
+    zs = np.arange(0.0, z_max, 0.001)
+    pts = np.stack([np.full_like(zs, xy[0]), np.full_like(zs, xy[1]), zs], 1)
+    uv, _ = cam.project(pts)
+    d = uv[-1] - uv[0]
+    n = float(np.linalg.norm(d))
+    if n < 1e-6:
+        return float("nan")
+    d /= n
+    pu = pix[:, 1] + 0.5 - uv[0, 0]
+    pv = pix[:, 0] + 0.5 - uv[0, 1]
+    top = float(np.max(pu * d[0] + pv * d[1]))  # blob's furthest reach up the vertical line, px
+    along = (uv - uv[0]) @ d
+    return float(np.interp(top, along, zs)) if along[-1] > along[0] else float("nan")
 
 
 def is_part(f: dict) -> bool:
@@ -621,6 +641,10 @@ def bolt_pose_3d(part: dict, cls: str, cams: dict[str, Camera]) -> dict | None:
                 n = float(np.linalg.norm(d))
                 if n > 1e-6:  # the blob's head end is the head's outer face: move to mid-head
                     h = h + np.r_[d / n * BOLT_HEAD_H[cls] / 2, 0.0]
+                vote = f.get("head_vote", 0)  # +1 / -1: the learned detector's head keypoint agrees / disagrees
+                if vote:
+                    opts.append((h, t, 0.05 if (swap == (vote > 0)) else 0.0))
+                    continue
                 # swapping against the view's own wider-end cue costs more the clearer the cue is
                 conf = f.get("head_conf", 0.1) * (0.3 if f.get("touch") else 1.0)
                 opts.append((h, t, 0.002 + 0.05 * conf if swap else 0.0))
@@ -643,6 +667,105 @@ def bolt_pose_3d(part: dict, cls: str, cams: dict[str, Camera]) -> dict | None:
         t = np.r_[h[:2] + d / np.linalg.norm(d) * horiz, t[2]]
     c = h + BOLT_CENTRE_FRAC * (t - h)
     return {"kit_id": cls, "state": pose, "head": h, "tip": t, "centre": c, "cost": best[0]}
+
+
+# Nuts that can rest on a side flat: across flats / corners / thickness (m, engine manifest), and the top-height
+# split between flat and on-edge in the LEFT (low side) view: flat tops measured 28 / 34 / 40 mm, on edge 41 /
+# 51 / 61 mm (new-engine renders, seeds 800-829), threshold midway.
+NUT_DIMS = {"nut_m24": (0.036, 0.0416, 0.0215), "nut_m30": (0.046, 0.0531, 0.0256), "nut_m36": (0.055, 0.0635, 0.031)}
+# measured across-sight blob width vs the rectangle model at the true axis (training seeds): width = k * model + b
+NUT_WIDTH_GAIN = {"left": (1.0, 0.0), "other": (1.0, 0.0)}
+NUT_EDGE_TOP = {"nut_m24": 0.0345, "nut_m30": 0.0425, "nut_m36": 0.0505}
+
+
+def _perp_width(f: dict, cam: Camera, xy, z: float) -> tuple[float, np.ndarray]:
+    """Blob extent across the camera's line of sight on the plane at height z (sight-line smear doesn't
+    widen it), and that across-sight unit direction."""
+    pix = f["pix"].astype(float)
+    w = rays_to_plane(cam, pix[:, 1] + 0.5, pix[:, 0] + 0.5, z)[:, :2]
+    r = np.asarray(xy, float) - cam.pos[:2]
+    r /= max(float(np.linalg.norm(r)), 1e-9)
+    p = np.array([-r[1], r[0]])
+    q = rays_to_plane(cam, np.array([f["uv"][0], f["uv"][0] + 1.0]), np.array([f["uv"][1]] * 2), z)
+    px = float(np.linalg.norm(q[1, :2] - q[0, :2]))
+    return float(np.ptp(w @ p)) + px, p
+
+
+def nut_pose_3d(part: dict, cls: str, cams: dict[str, Camera], left: list[dict] | None) -> dict | None:
+    """Flat or on edge for the big nuts, from how high the nut stands in the left view; on edge also its
+    hole axis (horizontal): the azimuth whose rectangle (thickness along the axis, across-corners across it)
+    best explains the blob widths across each view's line of sight."""
+    if cls not in NUT_DIMS or not left or "left" not in cams:
+        return None
+    xy = np.asarray(part["xy"], float)
+    cl = cams["left"]
+    guess, _ = cl.project(np.array([[xy[0], xy[1], 0.02]]))
+    near = [(float(np.hypot(f["uv"][0] - guess[0, 0], f["uv"][1] - guess[0, 1])), f) for f in left]
+    near = [nf for nf in near if nf[0] < 30.0]
+    if not near:
+        return None
+    fl = min(near, key=lambda t: t[0])[1]
+    top = top_height(fl["pix"], cl, xy)
+    if not np.isfinite(top):
+        return None
+    af, ac, th = NUT_DIMS[cls]
+    if top < NUT_EDGE_TOP[cls]:
+        return {"kit_id": cls, "state": "flat", "top": top, "axis": np.array([0.0, 0.0, 1.0]), "xy": xy}
+    zc = PART_CENTRE_Z[cls]["on_edge"]
+    meas = []
+    for v, f in [("left", fl), *[(v, f) for v, f in part["views"].items() if v in cams]]:
+        if f.get("touch"):
+            continue
+        wv, pv = _perp_width(f, cams[v], xy, zc)
+        meas.append((wv, pv, NUT_WIDTH_GAIN["left" if v == "left" else "other"]))
+    best = None
+    for phi in np.radians(np.arange(0.0, 180.0, 2.0)):
+        a = np.array([math.cos(phi), math.sin(phi)])
+        err = sum((wv - (k * (th * abs(a @ pv) + ac * math.sqrt(max(0.0, 1 - (a @ pv) ** 2))) + b)) ** 2
+                  for wv, pv, (k, b) in meas)
+        if best is None or err < best[0]:
+            best = (err, a)
+    a = best[1] if best else np.array([1.0, 0.0])
+    return {"kit_id": cls, "state": "on_edge", "top": top, "axis": np.array([a[0], a[1], 0.0]), "xy": xy,
+            "fit_rms": math.sqrt(best[0] / max(len(meas), 1)) if best else float("nan")}
+
+
+def nut_keypoint_fit(xy, cls: str, cams: dict[str, Camera], boxes: dict[str, list[dict]]) -> dict | None:
+    """Fit the learned detector's nut face keypoints (local_x, local_y: AF/2 from the centre in the face
+    plane) in every view with a matching box, two ways: on edge (vertical face plane, centre at the on-edge
+    height; free: plane azimuth, in-plane turn) and flat (horizontal face, flat height; free: turn).
+    Returns {axis (on edge), err_edge, err_flat} in px^2, or None without a box. Axis 2 deg median on renders."""
+    half = NUT_DIMS[cls][0] / 2
+    ce = np.array([xy[0], xy[1], PART_CENTRE_Z[cls]["on_edge"]])
+    cf = np.array([xy[0], xy[1], PART_CENTRE_Z[cls]["flat"]])
+    psi = np.radians(np.arange(0.0, 180.0, 1.0))[:, None]
+    t = np.radians(np.arange(0.0, 360.0, 3.0))[None, :]
+    err = np.zeros((psi.shape[0], t.shape[1]))
+    err_f = np.zeros(t.shape[1])
+    used = 0
+    for v, cam in cams.items():
+        uv, ok = cam.project(ce[None])
+        b = _match_box(uv[0], [b for b in boxes.get(v, []) if b["cls"] == cls and b.get("kpts") is not None])
+        if not ok[0] or b is None:
+            continue
+        used += 1
+        for kp, dt in ((b["kpts"][1], 0.0), (b["kpts"][2], math.pi / 2)):
+            ex, ey = np.cos(psi), np.sin(psi)
+            c_, s_ = np.cos(t + dt), np.sin(t + dt)
+            pts = np.stack([ce[0] + half * c_ * ex, ce[1] + half * c_ * ey,
+                            ce[2] + half * s_ * np.ones_like(ex)], -1).reshape(-1, 3)
+            puv, _ = cam.project(pts)
+            err += np.sum((puv - kp) ** 2, axis=1).reshape(err.shape)
+            tf = (t + dt)[0]
+            pf = np.stack([cf[0] + half * np.cos(tf), cf[1] + half * np.sin(tf), np.full_like(tf, cf[2])], -1)
+            puv, _ = cam.project(pf)
+            err_f += np.sum((puv - kp) ** 2, axis=1)
+    if not used:
+        return None
+    i = int(np.unravel_index(np.argmin(err), err.shape)[0])
+    p = float(psi[i, 0])
+    return {"axis": np.array([-math.sin(p), math.cos(p), 0.0]), "err_edge": float(err.min()),
+            "err_flat": float(err_f.min()), "views": used}
 
 
 def refine_scene(scene, info: dict, max_dist: float = 0.05):
@@ -669,6 +792,22 @@ def refine_scene(scene, info: dict, max_dist: float = 0.05):
         p.state = b["state"]
         p.keypoints = {**p.keypoints, "head": [float(x) for x in b["head"]], "tip": [float(x) for x in b["tip"]],
                        "centre": [float(x) for x in b["centre"]]}
+    for n in info.get("nuts3d", []):
+        cands = [p for p in scene.parts if p.kit_id == n["kit_id"]]
+        if not cands:
+            continue
+        p = min(cands, key=lambda p: float(np.linalg.norm(np.subtract(p.pos[:2], n["xy"]))))
+        if float(np.linalg.norm(np.subtract(p.pos[:2], n["xy"]))) > max_dist:
+            continue
+        z = PART_CENTRE_Z[n["kit_id"]][n["state"]]
+        p.pos = [float(p.pos[0]), float(p.pos[1]), float(z)]
+        p.state = n["state"]
+        p.axis = [float(x) for x in n["axis"]]
+        if n["state"] == "on_edge":  # faces: half the thickness either way along the hole axis
+            half = NUT_DIMS[n["kit_id"]][2] / 2
+            c = np.array(p.pos)
+            p.keypoints = {**p.keypoints, "centre": c.tolist(), "face_a": (c + half * n["axis"]).tolist(),
+                           "face_b": (c - half * n["axis"]).tolist()}
     return scene
 
 
@@ -877,8 +1016,10 @@ def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | N
             ex = gripper_mask(dilate=6) if v == "wrist" else robot_mask(cams[v], joint_pos)
             views[v] = start_parts(images[v], cams[v], exclude=ex, view=v)
     parts = fuse_parts(views, cams)
+    boxes_by_view: dict[str, list[dict]] = {}
     if box_detector is not None:
-        add_box_votes(parts, {v: box_detector.detect(images[v]) for v in views})
+        boxes_by_view = {v: box_detector.detect(images[v]) for v in views}
+        add_box_votes(parts, boxes_by_view)
     gdets: dict[str, list[tuple]] = {}
     targets: list[dict] = []
     if goal_images and "wrist" in goal_images:
@@ -899,6 +1040,38 @@ def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | N
     for v, d in part_detections(parts, labels, cams).items():
         dets.setdefault(v, []).extend(d)
     info["parts"] = [(lab, sorted(p["views"]), [round(float(x), 3) for x in p["xy"]]) for lab, p in zip(labels, parts)]
+    big_nuts = [(p, lab) for p, lab in zip(parts, labels) if lab in NUT_DIMS]
+    if big_nuts and "left" in images and fx is not None:
+        if "left" not in cams and "left" in side_cams:
+            cal = calibrate_side(images["left"], side_cams["left"], fx)
+            if cal is not None and cal[1] < 0.35:
+                cams["left"] = cal[0]
+        if "left" in cams:
+            left = start_parts(images["left"], cams["left"], exclude=robot_mask(cams["left"], joint_pos), view="left")
+            info["nuts3d"] = [n for n in (nut_pose_3d(p, lab, cams, left) for p, lab in big_nuts) if n is not None]
+            if box_detector is not None and any(n["state"] == "on_edge" for n in info["nuts3d"]):
+                kp_boxes = {v: box_detector.detect(images[v]) for v in ("left", "right") if v in cams and v in images}
+                for n in info["nuts3d"]:
+                    if n["state"] != "on_edge":
+                        continue
+                    k = nut_keypoint_fit(n["xy"], n["kit_id"], {v: cams[v] for v in kp_boxes}, kp_boxes)
+                    if k is None:
+                        continue
+                    # state stays with the top height (overruling it with err_flat vs err_edge was no better)
+                    n.update(axis=k["axis"], axis_from="keypoints")
+    for p, lab in zip(parts, labels):  # the detector's bolt keypoints (1 head top, 2 tip) settle head vs tip
+        if not lab.startswith("bolt") or not boxes_by_view:
+            continue
+        for v, f in p["views"].items():
+            b = _match_box(f["uv"], [b for b in boxes_by_view.get(v, []) if b["cls"].startswith("bolt")
+                                     and b.get("kpts") is not None])
+            if b is None:
+                continue
+            hk = b["kpts"][1]
+            dh = float(np.hypot(*(np.asarray(f["head_uv"]) - hk)))
+            dt = float(np.hypot(*(np.asarray(f["tip_uv"]) - hk)))
+            if abs(dh - dt) > 3.0:
+                f["head_vote"] = 1 if dh < dt else -1
     info["bolts3d"] = [b for b in (bolt_pose_3d(p, lab, cams) for p, lab in zip(parts, labels) if lab.startswith("bolt"))
                        if b is not None]
     return dets, gdets, info

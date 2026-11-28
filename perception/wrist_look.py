@@ -1,0 +1,217 @@
+"""Close-range re-measurement of one part from the wrist camera (task 18, the engine twin's "look").
+
+From the pre-grasp pose (palm ~0.3 m over the part, looking down) a pixel is ~1.2 mm on the table and the
+wrist camera's pose is exact (FK of the measured joints, perception/fk.py), so a part's blob gives its
+centre to about a millimetre: far better than the step-0 view (5 mm median). No network, no weights.
+
+    m = measure_part(rgb, joint_pos, kit_id, dims, believed_xy, state)
+    -> None, or {"pos": [x, y, z], "axis": unit 3-vector, "state": "lying" | "flat" | "on_edge", "shift_mm": ...}
+
+`dims`: the kit part's sizes in metres (shape, across_flats, thickness, length, head_height, outer_diameter).
+Parts are light grey on a dark table: pixels clearly brighter than the table, unsaturated, outside the
+gripper. The blob nearest to where the twin believes the part is, of a plausible size, is taken.
+- Lying bolt: its two ends along the blob's long axis; the centre is their midpoint (the body origin is the
+  middle of the full length), the head is the wider end.
+- Nut / washer lying flat: the filled blob's centroid; for a nut also `flat_yaw`, the direction of a flat's
+  normal modulo 60 degrees (the hexagon's 6th harmonic), which the grasp and the pocket need. A nut on edge is a solid rectangle about across-flats
+  by thickness with no hole: it is reported as state "on_edge" with its (horizontal) axis along the short side.
+- Bolt standing on its head: a round blob the size of the head, seen from straight above; state "standing".
+Leaning bolts are not measured (None): their pose comes from the step-0 estimate.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .fk import wrist_camera
+
+MAX_SHIFT = 0.06  # m: a blob further than this from the believed position is another part
+MIN_PIXELS = 60
+
+
+def _mask(rgb: np.ndarray, exclude: np.ndarray | None, level: float = 30.0) -> np.ndarray:
+    import cv2
+
+    img = rgb if rgb.dtype == np.uint8 else np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    v, s = hsv[..., 2].astype(np.float32), hsv[..., 1].astype(np.float32)
+    table = float(np.median(v[s < 110])) if np.any(s < 110) else float(np.median(v))
+    m = ((v > table + max(level, 0.005 * level * (255.0 - table))) & (s < 60)).astype(np.uint8)
+    if exclude is not None:
+        m &= ~exclude.astype(np.uint8) & 1
+    # A threaded shank is striped dark and light: close the stripes (5 px is ~5 mm here; parts start >= 1 cm apart).
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def _plane_points(cam, u: np.ndarray, v: np.ndarray, z: float) -> np.ndarray:
+    d = np.stack([(u - cam.width / 2) / cam.f, -(v - cam.height / 2) / cam.f, -np.ones_like(u)], 1) @ cam.R.T
+    t = (z - cam.pos[2]) / d[:, 2]
+    return (cam.pos + t[:, None] * d)[:, :2]
+
+
+def _blob_candidates(mask: np.ndarray) -> list[dict]:
+    import cv2
+
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out = []
+    h, w = mask.shape
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if area < MIN_PIXELS:
+            continue
+        comp = (lab[y:y + bh, x:x + bw] == i).astype(np.uint8)
+        cs, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        filled = np.zeros_like(comp)
+        cv2.drawContours(filled, cs, -1, 1, -1)
+        fy, fx = np.nonzero(filled)
+        out.append({"u": fx + x + 0.5, "v": fy + y + 0.5, "area": int(area), "filled": int(len(fy)),
+                    "edge": bool(x <= 3 or y <= 3 or x + bw >= w - 3 or y + bh >= h - 3)})
+    return out
+
+
+def _extent(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Centroid, major and minor unit axes, and the points' coordinates along them."""
+    c = pts.mean(0)
+    _, evec = np.linalg.eigh(np.cov((pts - c).T))
+    major = evec[:, 1]
+    minor = np.array([-major[1], major[0]])
+    return c, major, minor, (pts - c) @ major, (pts - c) @ minor
+
+
+def hex_yaw(pts: np.ndarray) -> tuple[float, float]:
+    """(yaw of a flat's normal, modulo 60 degrees, in [0, pi/3); strength 0..1) of a hexagonal outline from
+    its filled points on the table plane: the phase of the 6th harmonic of the outline's radius about the
+    centroid. The corners are the far points, a flat's normal lies 30 degrees from a corner."""
+    c = pts.mean(0)
+    d = pts - c
+    ang = np.arctan2(d[:, 1], d[:, 0])
+    r = np.hypot(d[:, 0], d[:, 1])
+    bins = np.floor((ang + math.pi) / (2 * math.pi) * 180).astype(int) % 180
+    edge = np.zeros(180)
+    np.maximum.at(edge, bins, r)
+    if np.count_nonzero(edge) < 170:
+        return 0.0, 0.0
+    theta = -math.pi + (np.arange(180) + 0.5) * (2 * math.pi / 180)
+    z = np.sum((edge - edge.mean()) * np.exp(-6j * theta)) / 180
+    corner = -np.angle(z) / 6.0  # r(theta) ~ A cos(6 (theta - corner))
+    strength = float(2 * abs(z) / max(edge.mean(), 1e-9) / 0.07)  # a hexagon's 6th harmonic is ~7% of its mean radius
+    return float((corner + math.pi / 6) % (math.pi / 3)), min(strength, 1.5)
+
+
+def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
+                 exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None) -> dict | None:
+    """See the module docstring. `why` (a list) receives the reasons when the result is None. Two brightness
+    levels: the strict one keeps neighbours apart, the loose one keeps a dim threaded shank in one piece."""
+    why = why if why is not None else []
+    for level in (45.0, 30.0):
+        m = _measure(rgb, joint_pos, kit_id, dims, believed_xy, state, exclude, axis_hint, why, level)
+        if m is not None:
+            return m
+    return None
+
+
+def _measure(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
+                 exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None, level: float = 30.0) -> dict | None:
+    """See the module docstring.  (a list) receives the reason when the result is None."""
+    why = why if why is not None else []
+    shape = dims["shape"]
+    state = (state or "").lower()
+    if shape == "bolt" and state == "leaning":
+        why.append("leaning bolt: not measured")
+        return None
+    cam = wrist_camera(joint_pos)
+    if exclude is None:
+        try:
+            from .classical import gripper_mask
+
+            exclude = gripper_mask(rgb.shape[:2])
+        except Exception:
+            exclude = None
+    believed = np.asarray(believed_xy, float)[:2]
+    af, th = float(dims.get("across_flats", 0.0)), float(dims.get("thickness", 0.0))
+    if shape == "bolt":
+        z_mid = 0.5 * af
+        full = float(dims["length"]) + float(dims["head_height"])
+        expect = full
+    else:
+        z_mid = 0.5 * th
+        expect = max(af * 2 / math.sqrt(3.0), float(dims.get("outer_diameter", 0.0)))
+    cands = []
+    for b in _blob_candidates(_mask(rgb, exclude, level)):
+        pts = _plane_points(cam, b["u"], b["v"], z_mid)
+        d = float(np.linalg.norm(pts.mean(0) - believed))
+        if d < MAX_SHIFT + 0.5 * expect:
+            cands.append((d, b, pts))
+    if not cands:
+        why.append("no blob near the believed position")
+        return None
+    for _, b, pts in sorted(cands, key=lambda c: c[0]):  # the nearest blob that passes as this part
+        m = _fit(cam, b, pts, dims, believed, z_mid, axis_hint, why)
+        if m is not None:
+            return m
+    return None
+
+
+def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid: float, axis_hint, why: list
+         ) -> dict | None:
+    shape = dims["shape"]
+    af = float(dims.get("across_flats", 0.0))
+    if shape == "bolt":
+        full = float(dims["length"]) + float(dims["head_height"])
+        expect = full
+    else:
+        expect = max(af * 2 / math.sqrt(3.0), float(dims.get("outer_diameter", 0.0)))
+    c, major, minor, q, qm = _extent(pts)
+    length, width = float(np.ptp(q)), float(np.ptp(qm))
+    hole = 1.0 - b["area"] / max(b["filled"], 1)
+    out: dict = {"blob_mm": [round(1000 * length, 1), round(1000 * width, 1)], "hole": round(hole, 3)}
+    if b["edge"]:
+        why.append(f"blob {out['blob_mm']} mm cut by the image border")
+        return None  # its centre would be biased
+    if shape == "bolt" and length < 0.75 * full and width > 0.7 * length and 0.75 * af <= length <= 1.45 * af:
+        # A round blob the size of the head: the bolt stands on its head (seen from straight above).
+        hh = float(dims["head_height"])  # the outline is the head, at about its own height
+        c = _plane_points(cam, b["u"], b["v"], hh).mean(0)
+        out.update(pos=[float(c[0]), float(c[1]), 0.5 * full], axis=[0.0, 0.0, -1.0], state="standing")
+    elif shape == "bolt":
+        if not 0.9 * full <= length <= 1.18 * full:
+            why.append(f"blob {out['blob_mm']} mm is not a {1000 * full:.0f} mm bolt")
+            return None  # merged with a neighbour, or partly hidden
+        lo, hi = float(q.min()), float(q.max())
+        mid = c + major * 0.5 * (lo + hi)
+        span = hi - lo
+        w_lo = float(np.ptp(qm[q < lo + 0.25 * span])) if np.any(q < lo + 0.25 * span) else 0.0
+        w_hi = float(np.ptp(qm[q > hi - 0.25 * span])) if np.any(q > hi - 0.25 * span) else 0.0
+        axis = major if w_hi >= w_lo else -major  # tip -> head: the head is the wider end
+        if max(w_lo, w_hi) < 1.15 * max(min(w_lo, w_hi), 1e-6) and axis_hint is not None:
+            hint = np.asarray(axis_hint, float)[:2]
+            axis = major if major @ hint >= 0 else -major
+        out.update(pos=[float(mid[0]), float(mid[1]), z_mid], axis=[float(axis[0]), float(axis[1]), 0.0],
+                   state="lying")
+    else:
+        th = float(dims.get("thickness", 0.0))
+        on_edge = (shape == "nut" and hole < 0.06 and length > 1.35 * max(width, 1e-6) and width < 0.8 * af
+                   and 0.75 * af <= length <= 1.3 * expect and 0.7 * th <= width <= 1.4 * th)
+        if on_edge:
+            pts = _plane_points(cam, b["u"], b["v"], 0.5 * af)
+            c, major, minor, q, qm = _extent(pts)
+            out.update(pos=[float(c[0]), float(c[1]), 0.5 * af], axis=[float(minor[0]), float(minor[1]), 0.0],
+                       state="on_edge")
+        else:
+            if not 0.8 * expect <= length <= 1.25 * expect:
+                why.append(f"blob {out['blob_mm']} mm is not a {1000 * expect:.0f} mm {shape}")
+                return None
+            out.update(pos=[float(c[0]), float(c[1]), z_mid], axis=[0.0, 0.0, 1.0], state="flat")
+            if shape == "nut":
+                yaw, strength = hex_yaw(pts)
+                if 0.5 <= strength <= 1.5:
+                    out.update(flat_yaw=yaw, hex=round(strength, 2))
+    shift = float(np.linalg.norm(np.asarray(out["pos"][:2]) - believed))
+    if shift > MAX_SHIFT:
+        why.append(f"blob {1000 * shift:.0f} mm from the believed position")
+        return None
+    out["shift_mm"] = round(1000 * shift, 1)
+    return out

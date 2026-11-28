@@ -7,7 +7,8 @@ references (torch layers and Ultralytics YOLO11-pose blocks, checked with pickle
 judged image's lock file, 8.4.216).
 
     det = W3joeDetector("/weights/w3joe/detector.pt")
-    det.detect(rgb)  # -> [{"cls": "nut_m30", "conf": 0.93, "box": (x0, y0, x1, y1), "centre": (u, v)}]
+    det.detect(rgb)  # -> [{"cls": "nut_m30", "conf": 0.93, "box": (x0, y0, x1, y1), "centre": (u, v), "kpts": 6x2}]
+    Nut / washer keypoints (classes.json): 0 centre, 1 local_x (+AF/2 along the face's x), 2 local_y (+AF/2 along y).
 """
 
 from __future__ import annotations
@@ -52,9 +53,11 @@ class W3joeDetector:
             img = np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8)
         r = self.pred(source=np.ascontiguousarray(img[..., ::-1]))[0]  # Ultralytics wants BGR arrays
         out = []
-        for c, s, xy in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxy.tolist()):
+        kps = r.keypoints.data.cpu().numpy() if r.keypoints is not None else [None] * len(r.boxes)
+        for c, s, xy, kp in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxy.tolist(), kps):
             out.append({"cls": self.names[int(c)], "conf": float(s), "box": tuple(xy),
-                        "centre": ((xy[0] + xy[2]) / 2, (xy[1] + xy[3]) / 2)})
+                        "centre": ((xy[0] + xy[2]) / 2, (xy[1] + xy[3]) / 2),
+                        "kpts": None if kp is None else kp[:, :2].astype(float)})
         return out
 
 
@@ -87,3 +90,13 @@ def get() -> W3joeDetector | None:
             print(f"[w3joe_detector] not used: {type(e).__name__}: {e}", flush=True)
             return None
     return _DET
+
+
+def warmup() -> bool:
+    """Load the detector and run it once on a blank frame. Call it from the policy's load() (30 min startup
+    budget): the first load + inference takes ~15-20 s on CPU, which would otherwise land in the first /act."""
+    det = get()
+    if det is None:
+        return False
+    det.detect(np.zeros((360, 640, 3), np.uint8))
+    return True
