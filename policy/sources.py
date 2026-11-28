@@ -532,9 +532,15 @@ def _keep_image_seats(text: list[dict], image: list[dict]) -> list[dict]:
         if clash is not None:
             _log(f"text goal {kit} -> tray overruled by the goal views: {kit} -> {seat}")
             clash["seat"] = seat
-        elif not any(t["seat"] == seat for t in out) and not any(t["kit_id"] == kit for t in out):
+        elif os.environ.get("RC_IMAGE_ADD_GOALS", "0") == "1" and not any(t["seat"] == seat for t in out) \
+                and not any(t["kit_id"] == kit for t in out):
+            # OFF by default (kp-training, random set R1-Lnet: 43/80 episodes got an EXTRA goal this way: the goal
+            # views read an EMPTY hole/pocket as the part that fits it). The text names the goal set (100/100 on the
+            # blind holdout); the goal views only correct a text tray goal above, they never add a goal.
             _log(f"goal views add {kit} -> {seat}, which the text missed")
             out.append({"kit_id": kit, "seat": seat, "conf": float(i.get("conf", 1.0)), "source": "image"})
+        else:
+            _log(f"goal views suggest {kit} -> {seat}, which the text does not name: not added")
     return out
 
 
@@ -772,9 +778,17 @@ def _twin_start(cls, obs: dict[str, Any], config: dict) -> Planner:
          f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
     try:
         from perception.engine_twin import EngineTwinPlanner
-    except ImportError as exc:
-        raise RuntimeError(f"perception.engine_twin is not importable: {exc}") from exc
-    return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
+
+        return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
+    except Exception as exc:  # a scene the engine twin cannot build (or it is missing): never hold over it
+        _log(f"ENGINE TWIN NOT USED ({exc!r}): falling back to the arm-only twin for this episode")
+    try:
+        from perception.twin import TwinPlanner
+
+        return TwinPlanner(obs, scene)
+    except Exception as exc:
+        _log(f"arm-only twin failed too ({exc!r}); its own start path decides")
+        return _start_before_twin(cls, obs, config)
 
 
 EstimatePlanner.start = classmethod(_twin_start)

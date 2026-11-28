@@ -129,6 +129,18 @@ def _reach(dims: dict) -> float:
     return max(float(dims.get("across_flats", 0.0)) * 2 / math.sqrt(3.0), float(dims.get("outer_diameter", 0.0)))
 
 
+def _looks_like(m: dict, dims: dict) -> bool:
+    """Shape evidence beyond size, seen from straight above: a flat nut is a hexagon with a hole, a washer a
+    round ring, a bolt on its head a filled hexagon; a lying bolt and a nut on edge are told by their outline."""
+    if m["state"] == "lying":
+        return not m.get("headless")  # a bolt shows its head
+    if m["state"] != "flat":
+        return True
+    if dims["shape"] == "nut":
+        return "flat_yaw" in m
+    return m.get("hex", 0.0) < 0.35 and m.get("hole", 0.0) >= 0.12  # washer
+
+
 def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
                  exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None,
                  kits: dict | None = None, max_shift: float = MAX_SHIFT, z_base: float = 0.0) -> dict | None:
@@ -137,7 +149,8 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
     The blobs are taken nearest first: the part is the nearest blob that passes as a part of this kind.
     `kits` ({kit_id: dims} of what it could be): at this range the SIZE is unambiguous (bolts are 60 / 85 /
     119 mm long, nuts 36 / 46 / 55 mm across flats), so when that blob does not fit `kit_id` (off by more than
-    12 %) and fits another kit part of the same shape within 6 %, the result carries that part's "kit_id".
+    12 %, or is not this kind of part: a ring where a nut was believed) and fits another kit part within 6 %,
+    of any kind, the result carries that part's "kit_id".
     `z_base`: the height of the surface the part lies on (0 = the table; a seat's floor or the block's top for
     a part on the fixture), so its blob is scaled at the right distance; flat parts only then."""
     why = why if why is not None else []
@@ -154,7 +167,11 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
         except Exception:
             exclude = None
     believed = np.asarray(believed_xy, float)[:2]
-    others = [(k, d) for k, d in (kits or {}).items() if k != kit_id and d.get("shape") == dims["shape"]]
+    # Size is re-read within the shape; the KIND only between flat nuts and washers (a hexagon against a ring,
+    # the same outer size): a small bolt and a nut on edge have too similar an outline to swap on.
+    ring = ("nut", "washer")
+    others = [(k, d) for k, d in (kits or {}).items() if k != kit_id and (
+        d.get("shape") == dims["shape"] or (dims["shape"] in ring and d.get("shape") in ring))]
     reach = max_shift + 0.5 * max([_reach(dims)] + [_reach(d) for _, d in others])
     seen = False
     for level in (45.0, 30.0):
@@ -168,18 +185,19 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
             own = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)), dims, believed,
                        z_base + _z_mid(dims), axis_hint, why, max_shift)
             own_err = _size_error(own, dims) if own is not None else 9.9
+            if own is not None and own["state"] == "flat" and not _looks_like(own, dims):
+                own_err = max(own_err, 0.5)  # the right size but not this kind of part (a ring taken for a nut)
             if own is not None and own_err <= 0.12:
                 return own
             best = None
             for kid, d in others:
                 m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(d)), d, believed,
                          z_base + _z_mid(d), axis_hint, [], max_shift)
-                if m is not None:
+                if m is not None and _looks_like(m, d) and (d["shape"] == dims["shape"] or m["state"] == "flat"):
                     err = _size_error(m, d)
                     if best is None or err < best[0]:
                         best = (err, kid, m)
-            if best is not None and best[0] < 0.06 and (dims["shape"] != "nut" or best[2]["state"] != "flat"
-                                                        or "flat_yaw" in best[2]):  # a flat nut must read as a hexagon
+            if best is not None and best[0] < 0.06:
                 m = best[2]
                 m["kit_id"] = best[1]
                 m["size_err"] = [round(own_err, 3) if own is not None else None, round(best[0], 3)]
@@ -223,9 +241,11 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
         w_lo = float(np.ptp(qm[q < lo + 0.25 * span])) if np.any(q < lo + 0.25 * span) else 0.0
         w_hi = float(np.ptp(qm[q > hi - 0.25 * span])) if np.any(q > hi - 0.25 * span) else 0.0
         axis = major if w_hi >= w_lo else -major  # tip -> head: the head is the wider end
-        if max(w_lo, w_hi) < 1.15 * max(min(w_lo, w_hi), 1e-6) and axis_hint is not None:
-            hint = np.asarray(axis_hint, float)[:2]
-            axis = major if major @ hint >= 0 else -major
+        if max(w_lo, w_hi) < 1.15 * max(min(w_lo, w_hi), 1e-6):
+            out["headless"] = True  # no wider end: the head is hidden or the blob is not a whole bolt
+            if axis_hint is not None:
+                hint = np.asarray(axis_hint, float)[:2]
+                axis = major if major @ hint >= 0 else -major
         out.update(pos=[float(mid[0]), float(mid[1]), z_mid], axis=[float(axis[0]), float(axis[1]), 0.0],
                    state="lying")
     else:
@@ -242,10 +262,10 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
                 why.append(f"blob {out['blob_mm']} mm is not a {1000 * expect:.0f} mm {shape} lying flat")
                 return None  # a hexagon or a ring from above is as wide as it is long
             out.update(pos=[float(c[0]), float(c[1]), z_mid], axis=[0.0, 0.0, 1.0], state="flat")
-            if shape == "nut":
-                yaw, strength = hex_yaw(pts)
-                if 0.5 <= strength <= 1.5:
-                    out.update(flat_yaw=yaw, hex=round(strength, 2))
+            yaw, strength = hex_yaw(pts)
+            out["hex"] = round(strength, 2)  # ~1 for a hexagon (a nut), ~0 for a ring (a washer)
+            if shape == "nut" and 0.5 <= strength <= 1.5:
+                out["flat_yaw"] = yaw
     shift = float(np.linalg.norm(np.asarray(out["pos"][:2]) - believed))
     if shift > max_shift:
         why.append(f"blob {1000 * shift:.0f} mm from the believed position")

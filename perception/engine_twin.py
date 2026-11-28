@@ -107,7 +107,7 @@ def part_start(tt, part, p, fixture) -> tuple[np.ndarray, np.ndarray]:
         return pos, np.asarray(kps["quat"], float)
     if part.shape == "bolt":
         yaw = math.atan2(axis[1], axis[0])
-        if state in ("standing", "head_down"):
+        if state in ("standing", "head_down", "upright"):  # a bolt at rest and upright stands on its head
             return (np.array([pos[0], pos[1], 0.5 * (part.length + part.head_height)]),
                     tt._quat_mul(tt._yaw_quat(yaw), np.array(tt._HEAD_DOWN_QUAT)))
         if state == "leaning":
@@ -118,7 +118,10 @@ def part_start(tt, part, p, fixture) -> tuple[np.ndarray, np.ndarray]:
             off_face = abs(float((pos[:2] - p0) @ inward))
             full = part.length + part.head_height
             if off_face > 0.6 * full + 0.02 or not x0 - 0.02 <= u_raw <= x1 + 0.02:
-                # Nowhere near the block's lean face: a bolt that is not lying there stands on its head.
+                # Nowhere near the block's lean face, so it cannot lean: a guess. It is put standing on its
+                # head where the head was seen (the one point both a standing and a lying bolt share), and
+                # flagged so the look searches a bolt's length around it and settles what it is.
+                p.guess = True
                 hx = np.asarray(kps["head"], float)[:2] if "head" in kps else pos[:2]
                 return (np.array([hx[0], hx[1], 0.5 * full]), tt._quat_mul(tt._yaw_quat(yaw), np.array(tt._HEAD_DOWN_QUAT)))
             u = float(np.clip(u_raw, x0 + 0.01, x1 - 0.01))
@@ -653,15 +656,22 @@ class EngineTwinPlanner:
                 yield from self.expert.lay_nut_flat(goal.part)
                 yield from self.expert.rest(goal.part)
                 self._laid_down.add(goal.part)
+                self._measured.discard(goal.part)
             return
         if part.shape != "bolt" or not goal.seat or env.seats[goal.seat].kind != "hole_vertical":
             return
+        if abs(env.bolt_points(goal.part)["axis"][2]) > 0.3 and (yield from self._to_look(goal.part)):
+            self._absent = False
+            yield (LOOK, goal.part)  # believed standing: see what is really there before the hand goes for it
+            if self._absent:
+                return
         for _ in range(2):
             if abs(env.bolt_points(goal.part)["axis"][2]) <= 0.3:
                 return
             yield from self.expert.lay_down(goal.part)
             yield from self.expert.rest(goal.part)
             self._laid_down.add(goal.part)
+            self._measured.discard(goal.part)
 
     def _wants_look(self, goal) -> bool:
         """RC_TWIN_LOOK: all = before every goal; 0 = never; auto = before every goal except a plain "into
@@ -703,14 +713,18 @@ class EngineTwinPlanner:
             else:
                 nrm = R[:, 2]
                 yaw = math.atan2(R[1, 0], R[0, 0]) if abs(nrm[2]) > 0.7 else math.atan2(nrm[1], nrm[0]) + math.pi / 2
-            return (yield from self._look_from_above(pos[:2], yaw))
+            long = part.length + part.head_height if part.shape == "bolt" and abs(R[2, 0]) <= 0.3 else 0.0
+            return (yield from self._look_from_above(pos[:2], yaw, long))
         except Exception as exc:
             _log(f"look at {name} skipped ({exc!r})")
             return False
 
-    def _look_from_above(self, xy, yaw: float):
+    def _look_from_above(self, xy, yaw: float, long: float = 0.0):
         """The moves that bring the wrist camera straight over table point `xy`, at the transfer height, the
-        hand turned to `yaw`. Returns False (no actions) when the point cannot be reached."""
+        hand turned to `yaw`. Returns False (no actions) when the point cannot be reached. `long`: the length
+        of a part lying there across the fingers: straight under the camera the point is ~54 px from the top
+        of the image (palm over it: ~143 px), so a long bolt is looked at from a little short of straight
+        above, whole in the frame."""
         import data.expert as E
         from perception.fk import wrist_camera
 
@@ -725,7 +739,8 @@ class EngineTwinPlanner:
             return False
         off = wrist_camera(q1).pos[:2] - xy  # camera relative to the palm, for this hand heading
         target = None
-        for frac in (1.0, 0.6, 0.0):
+        most = float(np.clip((143.0 - 0.5 * long / 0.00117 - 18.0) / 89.0, 0.3, 1.0))
+        for frac in (most, 0.6 * most, 0.0):
             p2 = xy - frac * off
             zz = ex.reachable_z(p2, rot)
             if zz is not None:
@@ -913,13 +928,14 @@ class EngineTwinPlanner:
             why: list = []
             kits = {k: dict(shape=v.shape, across_flats=v.across_flats, thickness=v.thickness, length=v.length,
                             head_height=v.head_height, outer_diameter=getattr(v, "outer_diameter", 0.0))
-                    for k, v in tw.tt.KIT.items() if v.shape == part.shape}
+                    for k, v in tw.tt.KIT.items()}
             # How far the part may be from where the twin has it: a step-0 estimate is within ~2 cm; a bolt the
             # hand has just laid down, or anything after a failed attempt, can be further off.
-            wide = self.replans > 0 or name in self._laid_down
+            wide = self.replans > 0 or name in self._laid_down or getattr(tw.est_parts.get(name), "guess", False)
             m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], tw.kit_of[name],
                              dims, pos[:2], state, axis_hint=R[:, 0], why=why, kits=kits,
-                             max_shift=0.07 if wide else 0.035)
+                             max_shift=(0.5 * (part.length + part.head_height) + 0.03 if part.shape == "bolt" else 0.07)
+                             if wide else 0.035)
             if m is not None and m.get("kit_id") and m["kit_id"] != tw.kit_of[name]:
                 if self._resize_part(name, m, obs):
                     self._absent = True  # the twin was rebuilt: the plan starts over on its goals
@@ -945,6 +961,7 @@ class EngineTwinPlanner:
                 p.yaw += (m["flat_yaw"] - p.yaw + step / 2) % step - step / 2
             new_pos, quat = part_start(tw.tt, part, p, tw.fixture)
             tw.move_part(name, new_pos, quat)
+            self._measured.add(name)
             turn = f", flats turned {math.degrees(p.yaw - math.atan2(R[1, 0], R[0, 0])):+.0f} deg" if "flat_yaw" in m else ""
             _log(f"action {self.steps}: look at {name}: {m['state']}, moved {m['shift_mm']} mm in the twin{turn} "
                  f"(blob {m['blob_mm']} mm) in {time.monotonic() - t0:.2f} s")
@@ -953,7 +970,27 @@ class EngineTwinPlanner:
 
     def _retarget(self, parts: list) -> list[dict]:
         """The instruction's goals for a corrected parts list: the policy's own text path when it is there
-        (policy/sources.py text_targets), else the same parser here."""
+        (policy/sources.py text_targets), else the same parser here. A goal the text gives by comparison
+        ("the smaller nut") is dropped when only one part of that kind is known: the other one is unseen or
+        misread, so which one this is cannot be said, and a wrong part in a seat costs the whole episode."""
+        import re
+
+        targets = self._text_targets(parts)
+        text = self.instruction.lower()
+        out = []
+        for t in targets:
+            kind = str(t["kit_id"]).split("_")[0]
+            compared = re.search(  # "the smaller nut", "the smaller of the two nuts", "the nut nearer the tray"
+                rf"\b(small|short|thin|narrow|light|larg|big|long|thick|wide|heav)\w*\b[^.,;]{{0,24}}\b{kind}s?\b"
+                rf"|\b{kind}s?\b[^.,;]{{0,6}}\b(nearer|closer|farther|further)\b", text)
+            if compared and sum(1 for p in parts if str(p.kit_id).startswith(kind + "_")) < 2:
+                _log(f"action {self.steps}: goal {t['kit_id']} -> {t.get('seat') or t.get('on')} not acted on: the text "
+                     f"compares two {kind}s and only one is known")
+                continue
+            out.append(t)
+        return out
+
+    def _text_targets(self, parts: list) -> list[dict]:
         for mod in ("policy.sources", "submission.policy.sources"):
             try:
                 return __import__(mod, fromlist=["text_targets"]).text_targets(parts, self.instruction)
@@ -979,13 +1016,18 @@ class EngineTwinPlanner:
             done = tuple(i for i, n in enumerate(names) if n in self.parts_done)
             targets = [t for t in self._retarget(est.parts)
                        if t.get("part_index") not in done and not (t.get("seat") in self.seats_done and not t.get("on"))]
-            if not targets:  # the text gives nothing new: keep the goals; the resized part's hole / pocket follows its size
+            if not targets and not self._text_targets(est.parts):  # no text goals at all: keep the goals; the seat follows the size
                 def seat_for(g):
                     size = m["kit_id"].split("_m")[-1].split("x")[0]
                     own = f"{g.seat.split('_')[0]}_m{size}"
                     return own if g.part == name and g.seat.split("_")[0] in ("hex", "bore") and own in tw.tt.SEATS else g.seat
                 targets = [{"kit_id": m["kit_id"] if g.part == name else tw.kit_of[g.part], "seat": seat_for(g),
                             "pose": g.pose, "on": tw.kit_of.get(g.on, ""), "src": "text"} for g in self.todo]
+            if not targets:  # it is not the part the goal meant, and no known part is: that goal is not acted on
+                self.todo = [g for g in self.todo if g.part != name]
+                _log(f"action {self.steps}: look at {name}: it is a {m['kit_id']}, not a {old_kit}; no goal is left "
+                     f"for it, {len(self.todo)} goal(s) go on")
+                return True
             est.targets = targets
             new = EngineTwin(est, tw.env.data.qpos[:6].copy(), float(obs["proprio"].get("gripper", 1.0)),
                              instruction=self.instruction, done_parts=done)

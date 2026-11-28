@@ -128,7 +128,13 @@ rocket socket packet lager first fist long large tray trays""".split()) - {"lage
 _PRE = [(r"[’`]", "'"), (r"\bit's head\b", "its head"), (r"\bin to\b", "into"), (r"\bthru\b", "through"),
         (r"\bsecond[- ](largest|smallest)\b", r"second-\1"), (r"\bmid sized\b", "mid-sized"),
         (r"\bm ?(\d\d)(?:x\d+)?\b", r"#\1"), (r"\b(\d\d)[ -]?mm\b", r"#\1"), (r"\bthe (\d\d)\b(?! ?(?:cm|s\b|sec|deg|%))", r"the #\1"),
-        (r"\b(in|into|to) the try\b", r"\1 the tray"), (r", than\b", ", then"), (r"\bthe to\b", "the two")]
+        (r"\b(in|into|to) the try\b", r"\1 the tray"), (r", than\b", ", then"), (r"\bthe to\b", "the two"),
+        # Synonyms a hidden task may use for the kit's seats and parts (same kit, "similar phrasing").
+        (r"\b(?:bin|box|container|basket|catch[- ]?tray|parts tray)\b", "tray"),
+        (r"\b(?:hex(?:agonal)? )?(?:socket|recess|slot|cavity|cut-?out)s?\b", "hex pocket"),
+        (r"\bhexagonal\b", "hex"),
+        (r"\b(?:opening|bore|aperture|through-hole)(s?)\b", r"hole\1"),
+        (r"\b(?:cap )?screw(s?)\b", r"bolt\1")]
 
 
 def _one_edit(a: str, b: str) -> bool:

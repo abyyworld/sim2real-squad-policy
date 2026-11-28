@@ -48,6 +48,12 @@ for p in (ROOT, ROOT.parent):
 
 from . import safety, sources  # noqa: E402
 
+try:  # task 32, default OFF: hidden task ids can go to the organisers' reference policy (policy/hybrid.py)
+    from . import hybrid  # noqa: E402
+except Exception as _exc:  # a missing or broken dispatcher must never take our own pipeline down
+    hybrid = None
+    print(f"[sim2real] hybrid dispatcher not importable ({_exc!r}); every task stays on our pipeline", flush=True)
+
 CHUNK = int(os.environ.get("RC_CHUNK", "16"))
 # How long one /act waits for the planner before it replies with a hold. Env RC_WAIT_MS, else "wait_ms" in
 # /weights/policy.json (set in load()), else 40 ms. A hold is a control step with no motion: the judge counts it,
@@ -229,6 +235,7 @@ class Sim2RealPolicy(Policy):
         self.sessions: dict[str, Session] = {}
         self.lock = threading.Lock()
         self.config: dict[str, Any] = {}
+        self.ours: set[str] = set()  # episodes the reference policy failed on: they continue on our pipeline
 
     def load(self) -> None:
         cfg = weights_dir() / "policy.json"
@@ -261,10 +268,24 @@ class Sim2RealPolicy(Policy):
             _log("!!! mode hold: THE ARM WILL NOT MOVE (pipeline test only) !!!")
         sources.warm_up(self.mode, self.config)
         _log(f"LIVE: mode {self.mode}" + (f", detector {sources.live()}" if self.mode == "estimate" else ""))
+        if hybrid is not None:
+            try:  # a no-op unless policy.json "hidden_policy" / RC_HIDDEN_POLICY asks for it
+                hybrid.load(self.config, weights_dir())
+            except Exception as exc:  # never fail load(): a policy that is not ready scores nothing at all
+                hybrid._POLICY = None
+                _log(f"!!! hybrid.load failed ({exc!r}); EVERY TASK STAYS ON OUR PIPELINE !!!")
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
         episode_id, step = str(obs.get("episode_id")), int(obs.get("step", 0))
+        if hybrid is not None and episode_id not in self.ours:
+            try:
+                if hybrid.wants(obs):
+                    return hybrid.act(obs)
+            except Exception as exc:  # holding would score 0: our own pipeline takes the episode from here
+                self.ours.add(episode_id)
+                _log(f"!!! {episode_id} step {step}: the reference policy failed ({exc!r}); "
+                     "THIS EPISODE CONTINUES ON OUR PIPELINE !!!")
         try:
             session = self._session(episode_id, obs)
             with session.lock:

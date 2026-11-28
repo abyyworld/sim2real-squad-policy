@@ -261,6 +261,25 @@ def instruction_kinds(instruction: str) -> set[str]:
     return {kind for word, kind in NOUNS[:3] if re.search(rf"\b{word}s?\b", t)}
 
 
+_PLURAL = re.compile(r"\b(both|two|each|all)\b")
+_COMPARE = r"(smaller|smallest|shorter|larger|largest|bigger|biggest|longer|middle-sized|middle|medium-sized|medium)"
+
+
+def instruction_kind_counts(instruction: str) -> dict[str, int]:
+    """How many parts of each kind the instruction implies are in the scene: 1 when it names the kind, 2 when
+    it compares or counts them ("the smaller bolt", "both nuts", "the two washers", "bolts")."""
+    t = (instruction or "").lower()
+    out = {}
+    for word, kind in NOUNS[:3]:
+        if not re.search(rf"\b{word}s?\b", t):
+            continue
+        two = (re.search(rf"\b{_COMPARE} (?:one of the (?:two )?)?{word}s?\b", t)
+               or re.search(rf"\b(both|two|each|all)(?: of)?(?: the)? {word}s?\b", t)
+               or re.search(rf"\b{word}s\b", t))
+        out[kind] = 2 if two else 1
+    return out
+
+
 def moved_parts(parts: list[dict], goal_xy: list[np.ndarray], max_dist: float = 0.025) -> list[int]:
     """Indices of the start parts no longer at their start place in the goal views: the goal parts.
     (Clutter and decoys stay put.)"""
@@ -318,15 +337,17 @@ def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], kinds: set
         return c, score(c)
 
     pick: dict[int, str] = {}
+    which: dict[int, int] = {}
     if pool:
         cost = np.array([[-joint(m, p)[1] for p in pool] for m in merged])
         rows, cols = linear_sum_assignment(cost)
         pick = {i: joint(merged[i], pool[j])[0] for i, j in zip(rows, cols)}
+        which = {i: int(j) for i, j in zip(rows, cols)}
     out = []
     for i, m in enumerate(merged):
         if pool and i not in pick:
             continue  # more tray blobs than parts that moved: the extra ones are fragments
         cls = pick.get(i) or joint(m, None)[0]
         out.append({"kit_id": cls, "seat": "tray", "on": "", "pose": "", "conf": 0.9, "point": np.r_[m["xy"], 0.015],
-                    "uv": next(iter(m["views"].values()))["uv"]})
+                    "uv": next(iter(m["views"].values()))["uv"], "pool_index": which.get(i)})
     return out

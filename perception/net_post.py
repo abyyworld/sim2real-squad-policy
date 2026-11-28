@@ -25,7 +25,7 @@ from .estimator import FIXTURE_NOMINAL, MIN_WRIST_FIXTURE_POINTS, NOMINAL_SIDE
 from .fk import wrist_camera
 from .geometry import Camera, ray_plane
 from .scene import PART_CENTRE_Z, calibrate_from_fixture, fixture_from_wrist
-from .schema import INDEX, PART_CLASSES
+from .schema import CHANNELS, INDEX, PART_CLASSES
 
 CENTRE = {INDEX[(c, "centre")]: c for c in PART_CLASSES}
 
@@ -139,6 +139,70 @@ def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_p
             continue
         kept.append(i)
     return {**dets, "wrist": keep_other + [new_wrist[i] for i in sorted(kept)]}
+
+
+def goal_changes(start: dict[str, list[tuple]], goal: dict[str, list[tuple]], px: float = 8.0) -> dict[str, list[tuple]]:
+    """Goal-view part detections that were NOT already there at the start: "make the scene match the goal views".
+
+    start / goal: per-view detections [(channel, u, v, score)] of the SAME cameras (the goal wrist view is taken
+    at GOAL_Q = HOME_Q, where the episode starts; the side cameras never move), `start` decoded at a LOW
+    threshold (0.3) so a weak twin of a goal-view detection is still found.
+    A part detection in a goal view is dropped when the start view of that camera has one of the same family
+    (bolt / nut / washer) and keypoint name within `px`: it is static. That removes what cannot be a goal:
+    parts and clutter that never move, and the network's reading of an EMPTY hole or pocket as the part that fits
+    it (random set R1-Lnet: an extra goal in 43 of 80 episodes, e.g. nut_m36 -> hex_m36 x10). Fixture and robot
+    channels pass through. Views missing from `start` are returned unfiltered."""
+    out: dict[str, list[tuple]] = {}
+    for view, gd in goal.items():
+        if view not in start:
+            out[view] = list(gd)
+            continue
+        sd = [(CHANNELS[c][0].split("_")[0], CHANNELS[c][1], u, v) for c, u, v, _ in start[view]
+              if CHANNELS[c][0] in PART_CLASSES]
+        keep = []
+        for d in gd:
+            group, name = CHANNELS[d[0]]
+            if group in PART_CLASSES:
+                fam = group.split("_")[0]
+                if any(f == fam and n == name and (u - d[1]) ** 2 + (v - d[2]) ** 2 <= px * px for f, n, u, v in sd):
+                    continue
+            keep.append(d)
+        out[view] = keep
+    return out
+
+
+_GOAL_CACHE: dict = {}  # goal-view key -> filtered goal detections of that episode (computed once, at the start)
+
+
+def prepare(found: dict[str, list[tuple]], threshold: float, joint_pos, min_votes: float = 0.8,
+            goal_key=None, home_tol: float = 0.03) -> tuple[dict[str, list[tuple]], dict[str, list[tuple]]]:
+    """Everything between the network and estimator.scene_from_detections, in one call.
+
+    found: Estimator.detect output decoded at a LOW threshold (0.3), keys "s/<view>" (scene now) and "g/<view>"
+    (goal views). Returns (dets, gdets) for scene_from_detections:
+    - dets: the scene detections at `threshold`, refined (multi-view class vote, side-only parts, de-duplication);
+    - gdets: the goal-view detections at `threshold` that are NOT static (goal_changes against the scene views).
+    The goal change is a property of the episode (start vs goal), so it is computed once per `goal_key` (any
+    hashable id of the goal images, e.g. their base64 heads) and reused on later calls, when the arm has moved and
+    parts have been carried: differencing against a mid-episode view would be wrong. On the first call the wrist
+    view is differenced only if the arm is at GOAL_Q (where the goal wrist view was taken, = the start pose);
+    the side cameras always are."""
+    from .fk import GOAL_Q
+    from .model import filter_detections
+
+    scene = {k[2:]: v for k, v in found.items() if k.startswith("s/")}
+    goal = {k[2:]: filter_detections(v, threshold) for k, v in found.items() if k.startswith("g/")}
+    gdets = _GOAL_CACHE.get(goal_key) if goal_key is not None else None
+    if gdets is None and goal:
+        at_home = float(np.max(np.abs(np.asarray(joint_pos, float)[:6] - np.asarray(GOAL_Q, float)[:6]))) <= home_tol
+        ref = {v: d for v, d in scene.items() if v != "wrist" or at_home}
+        gdets = goal_changes(ref, goal)
+        if goal_key is not None:
+            if len(_GOAL_CACHE) >= 8:
+                _GOAL_CACHE.pop(next(iter(_GOAL_CACHE)))
+            _GOAL_CACHE[goal_key] = gdets
+    dets = refine({v: filter_detections(d, threshold) for v, d in scene.items()}, joint_pos, min_votes=min_votes)
+    return dets, gdets or {}
 
 
 def look(estimator, image: np.ndarray, joint_pos, hint_xy=None, kit_id: str | None = None, max_dist: float = 0.10,

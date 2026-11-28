@@ -473,7 +473,7 @@ class _Feed:
         return self.goals[self.index]
 
 
-LOOK, SURVEY, RESCAN = "LOOK", "SURVEY", "RESCAN"
+LOOK, SURVEY, RESCAN, VERIFY = "LOOK", "SURVEY", "RESCAN", "VERIFY"
 
 
 class TwinPlanner:
@@ -512,6 +512,8 @@ class TwinPlanner:
         self._estimate = getattr(est, "estimate_again", None)  # sources: the policy's own estimate, for a rescan
         self._q_home = np.asarray(p["joint_pos"], float).copy()  # the start view the estimator is built for
         self._redo_goals: list | None = None
+        self._verdict: str | None = None
+        self._look_ok: bool | None = None
         self._kinds_before: collections.Counter = collections.Counter()
         self._goals_before: tuple = ()
         self.gen = self._run()
@@ -588,7 +590,9 @@ class TwinPlanner:
         while True:  # park: hold still so the parts settle and the success hold completes
             yield {"values": [0.0] * 6, "gripper": ex.grip}
 
-    def _do_goals(self, todo: list):
+    def _do_goals(self, todo: list, strict: bool = False):
+        """`strict` (a redo after a rescan): act only on a part a close look has just measured; the rescan can
+        take clutter or a phantom for the goal part, and a wrong part put in a seat costs the points we have."""
         ex = self.expert
         tries: dict = {}
         while todo:
@@ -600,8 +604,12 @@ class TwinPlanner:
                 if goal.on and not goal.seat and self.look not in ("0", "off", "no"):
                     if (yield from self._to_look(goal.on)):  # the bolt the washer goes over: its tip must be exact
                         yield (LOOK, goal.on)
-                if self._wants_look(goal) and (yield from self._to_look(goal.part)):
+                self._look_ok = None
+                if (strict or self._wants_look(goal)) and (yield from self._to_look(goal.part)):
                     yield (LOOK, goal.part)
+                if strict and not self._look_ok:
+                    _log(f"redo {what}: the close look did not confirm the part; left alone")
+                    continue
                 yield from self._lay_on_edge_nut(goal.part)
                 gen = ex.actions()
                 while True:
@@ -651,43 +659,163 @@ class TwinPlanner:
         ex.lay_nut_flat = lay_nut_flat
 
     # ------------------------------------------------------------------ unfinished goals
-    SETTLE_STEPS = 16  # the judge ends the episode 6 steps after everything is seated
+    SETTLE_STEPS = 24  # the judge ends the episode 6 steps after everything is seated (16 fired on two
+    # episodes that were about to succeed)
     MAX_REDO = 2
 
     def _redo_unfinished(self):
         """The plan is done. If every goal counted the episode has ended (the judge stops 6 steps after the last
-        part is seated), so still being asked for actions after SETTLE_STEPS means something does not count:
-        go back to the start view, estimate the scene again and redo every goal whose part is not at its seat
-        (a missed grasp, a dropped part, a part taken for another). Free for episodes that succeed.
-        Only with RC_TWIN_REDO=1."""
+        part is seated), so still being asked for actions after SETTLE_STEPS means a placement does not count.
+        Free for episodes that succeed. Then, in this order (RC_TWIN_VERIFY=0 turns all of it off):
+        1. press every nut into its pocket: one jammed a few mm high and tilted goes down (eval fixture 508:
+           1 mm from the axis, 4.4 mm high), a seated one is not touched (the pads stop 1 mm over its top);
+        2. look at every pocket from above: a nut that is there but off-centre or turned against the pocket's
+           flats (fixture 501: 8 mm off, on the rim) is picked off the block and placed again;
+        3. back to the start view, estimate again, redo goals whose part lies elsewhere (a missed grasp, a
+           dropped part), but only parts seen with confidence and confirmed by a close look. RC_TWIN_REDO=0: off."""
         ex = self.expert
-        E = sys.modules[type(ex).__module__]
-        if os.environ.get("RC_TWIN_REDO", "0") != "1" or self._estimate is None:
-            return  # off until validated: a rescan took clutter for an unplaced goal part (fixture 505)
+        if os.environ.get("RC_TWIN_VERIFY", "1") == "0":
+            return
+        hold = lambda: {"values": [0.0] * 6, "gripper": ex.grip}  # noqa: E731
         for round_ in range(self.MAX_REDO):
             for _ in range(self.SETTLE_STEPS):
-                yield {"values": [0.0] * 6, "gripper": ex.grip}
+                yield hold()
+            nuts = [g for g in self._goals if g.seat and g.part in self.scene._parts
+                    and self.scene.seats[g.seat].kind == "hex_pocket" and self.scene.part_spec(g.part).shape == "nut"]
+            _log(f"verify {round_ + 1}: the episode is still running after the plan; pocket nuts {[g.part for g in nuts]}")
+            if round_ == 0 and nuts:
+                for g in nuts:
+                    try:
+                        yield from self._press_nut(g)
+                    except Exception as exc:
+                        _log(f"press {g.part}: {exc!r}")
+                for _ in range(self.SETTLE_STEPS):
+                    yield hold()
+            redo = []
+            for g in nuts:
+                try:
+                    self._verdict = None
+                    if (yield from self._to_look_at(self.scene.seats[g.seat].xy, None)):
+                        yield (VERIFY, g)
+                    if self._verdict == "off":
+                        redo.append(g)
+                except Exception as exc:
+                    _log(f"verify {g.part}: {exc!r}")
+            if redo:
+                yield from self._do_goals(redo)
+                continue
+            if os.environ.get("RC_TWIN_REDO", "1") == "0" or self._estimate is None:
+                return
             try:
-                yield from ex.gripper(E.OPEN)
-                palm, prot = ex.fk(self.env.target)
-                if palm[2] < E.SAFE_Z - 0.01:
-                    yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
-                yield from ex.move_q(self._q_home)
-                yield from ex.settle()
-                flush = getattr(ex, "_flush", None)
-                if flush is not None:
-                    yield from flush()
-                for _ in range(4):
-                    yield {"values": [0.0] * 6, "gripper": ex.grip}
-                self._redo_goals = None
-                yield (RESCAN, round_ + 1)
+                yield from self._rescan_from_home(round_)
             except Exception as exc:
                 _log(f"redo: going back to the start view failed ({exc!r})")
                 return
             todo = list(self._redo_goals or [])
             if not todo:
                 return
-            yield from self._do_goals(todo)
+            yield from self._do_goals(todo, strict=True)
+
+    def _rescan_from_home(self, round_: int):
+        ex = self.expert
+        E = sys.modules[type(ex).__module__]
+        yield from ex.gripper(E.OPEN)
+        palm, prot = ex.fk(self.env.target)
+        if palm[2] < E.SAFE_Z - 0.01:
+            yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+        yield from ex.move_q(self._q_home)
+        yield from ex.settle()
+        flush = getattr(ex, "_flush", None)
+        if flush is not None:
+            yield from flush()
+        for _ in range(4):
+            yield {"values": [0.0] * 6, "gripper": ex.grip}
+        self._redo_goals = None
+        yield (RESCAN, round_ + 1)
+
+    def _pad_reach(self) -> float:
+        """How far below the palm site the lowest point of the finger pads is, along the approach axis, at the
+        fingers' current opening (from the twin's own gripper geometry)."""
+        import mujoco
+
+        m, d = self.env.model, self.env.data
+        mujoco.mj_kinematics(m, d)
+        sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "gripperframe")
+        palm, R = d.site_xpos[sid], d.site_xmat[sid].reshape(3, 3)
+        reach = 0.0
+        for g in range(m.ngeom):
+            if "pad" not in (m.geom(g).name or "") or m.geom_type[g] != mujoco.mjtGeom.mjGEOM_BOX:
+                continue
+            c, Rg, h = d.geom_xpos[g], d.geom_xmat[g].reshape(3, 3), m.geom_size[g]
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    for sz in (-1, 1):
+                        reach = max(reach, float(R[:, 2] @ (c + Rg @ (h * [sx, sy, sz]) - palm)))
+        return reach if reach > 0.03 else 0.095
+
+    def _press_nut(self, goal):
+        """Fingers part-open over the nut's face, straight down until the pads are 1 mm over where the top of a
+        seated nut is, a short wait, back up."""
+        ex = self.expert
+        E = sys.modules[type(ex).__module__]
+        part, seat = self.scene.part_spec(goal.part), self.scene.seats[goal.seat]
+        tpos, quat = self.scene.seated_pose(goal)
+        yaw = 2.0 * math.atan2(float(quat[3]), float(quat[0])) + math.pi / 6  # pads on two corners: the widest face
+        rot = E._top_down(ex._yaw_near(yaw))
+        width = min(part.hole + 0.006, part.across_flats - 0.014)  # pads on the ring between hole and flats
+        yield from ex.gripper(self.opening_for(width), 4)
+        top = seat.floor_z + part.thickness + 0.001
+        low = np.array([seat.xy[0], seat.xy[1], top + self._pad_reach()])
+        high = low + np.array([0.0, 0.0, 0.06])
+        yield from ex.rise()
+        yield from ex.move(high, rot)
+        yield from ex.line(low, rot, 0.004)
+        for _ in range(6):
+            yield {"values": [0.0] * 6, "gripper": ex.grip}
+        yield from ex.line(high, rot, 0.012)
+        _log(f"press {goal.part}: pads to {1e3 * top:.1f} mm over {goal.seat}")
+        self.looks.append(f"press {goal.part}")
+
+    def _verify_at_seat(self, obs: dict, goal) -> None:
+        """From straight above the pocket: is the nut there, centred and turned with the pocket's flats?
+        Sets self._verdict to seated / off / missing; an off nut gets its measured pose (on the block)."""
+        self._verdict = "unknown"
+        try:
+            from .estimator import decode_image
+            from .wrist_look import measure_part
+
+            name = goal.part
+            part, _, _ = self.scene._parts[name]
+            seat = self.scene.seats[goal.seat]
+            zc = seat.top_z + 0.5 * part.thickness - 0.004  # between seated and on the rim
+            # measure_part works on the table plane at half the part's thickness: a "thickness" of twice the
+            # nut's height puts its measuring plane on the block instead.
+            dims = dict(shape="nut", across_flats=part.across_flats, thickness=2.0 * zc, length=0.0, head_height=0.0,
+                        outer_diameter=0.0)
+            why: list = []
+            m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], part.part_id, dims,
+                             np.asarray(seat.xy, float), "flat", why=why)
+            if m is None:
+                self._verdict = "missing"
+                _log(f"verify {name}: not seen at {goal.seat} ({'; '.join(map(str, why[-2:]))})")
+                return
+            off = float(np.hypot(m["pos"][0] - seat.xy[0], m["pos"][1] - seat.xy[1]))
+            _, quat = self.scene.seated_pose(goal)
+            want = 2.0 * math.atan2(float(quat[3]), float(quat[0]))
+            step = math.pi / 3
+            turn = None if "flat_yaw" not in m else (m["flat_yaw"] - want + step / 2) % step - step / 2
+            bad = off > 0.0045 or (turn is not None and abs(turn) > math.radians(8))
+            self._verdict = "off" if bad else "seated"
+            _log(f"verify {name} at {goal.seat}: {1e3 * off:.1f} mm from the axis"
+                 + ("" if turn is None else f", flats {math.degrees(turn):+.0f} deg") + f" -> {self._verdict}")
+            if bad:
+                yaw = want + (turn or 0.0)
+                c, s_ = math.cos(yaw), math.sin(yaw)
+                self.scene._parts[name] = (part, np.array([m["pos"][0], m["pos"][1], seat.top_z + 0.5 * part.thickness]),
+                                           np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]]))
+                self.looks.append(f"verify {name}: off")
+        except Exception as exc:
+            _log(f"verify {goal.part} failed ({exc!r})")
 
     def _rescan(self, obs: dict, round_: int) -> None:
         """A fresh estimate from the start view; the goals whose part is not at its seat are to be redone."""
@@ -698,7 +826,7 @@ class TwinPlanner:
             x, y, yaw = self.scene.fixture_pose
             est.fixture = {**(est.fixture or {}), "pos": [x, y, 0.0], "yaw": yaw}  # the seats stay where planned
             new = EstimatedScene(est)
-            left = [g for g in new.goals if not self._at_seat(new, g)]
+            left = [g for g in new.goals if not self._at_seat(new, g) and new._conf.get(g.part, 0.0) >= self.MIN_CONF]
             _log(f"redo {round_}: the episode is still running; parts "
                  f"{[(n, [round(float(v), 3) for v in new._parts[n][1][:2]]) for n in new._parts]}; "
                  f"not at their seats: {[(g.part, g.seat or 'on ' + g.on) for g in left]}")
@@ -1010,7 +1138,9 @@ class TwinPlanner:
             if m is None:
                 _log(f"look at {name}: kept the estimate ({'; '.join(map(str, why[-2:]))})")
                 self.looks.append(f"{name}: kept")
+                self._look_ok = False
                 return
+            self._look_ok = True
             new_pos = np.asarray(m["pos"], float)
             if part.shape == "bolt" or m["state"] == "on_edge":
                 rot = part_rotation(part.part_id, m["axis"])
@@ -1028,7 +1158,8 @@ class TwinPlanner:
             _log(f"look at {name} failed ({exc!r}); kept the estimate")
 
     def _marker(self, obs: dict, marker: tuple) -> None:
-        {SURVEY: self._survey_part, RESCAN: self._rescan}.get(marker[0], self._look_part)(obs, marker[1])
+        {SURVEY: self._survey_part, RESCAN: self._rescan, VERIFY: self._verify_at_seat}.get(
+            marker[0], self._look_part)(obs, marker[1])
 
     def produce(self, n: int, obs: dict | None = None) -> list[dict]:
         if obs is not None:

@@ -143,7 +143,7 @@ class ExpertParams:
     transit_z: float = SAFE_Z  # m, palm height for transfers (capped by reach)
     flange_step: float = FLANGE_STEP  # m per 50 ms step (0.44 m/s; stop at 0.6 m/s)
     settle_tol: float = SETTLE_TOL  # rad tracking error that counts as arrived
-    contact_lag: float = CONTACT_LAG  # rad lag that stops a slow descent
+    contact_lag: float = 0.02  # rad lag that stops a slow descent (servo lag alone reaches 0.013 near the table)
     grasp_raise: float = GRASP_RAISE  # m above the part centre for grasps
     grip_steps: int = GRIP_STEPS  # gripper wait floor (gated on measured opening)
     washer_sweep: float = WASHER_SWEEP  # m, trust mode in-hand offset of a flat washer
@@ -154,6 +154,7 @@ class ExpertParams:
     release_pocket: float = 0.004  # m between a nut's bottom and the pocket's top face at release
     release_hole: tuple = (0.006, 0.014, 0.022, 0.03, 0.04)  # m above seated, lowest clear one wins
     release_standing: tuple = (0.004, 0.01, 0.018, 0.026, 0.034)  # m, standing bolt in the tray
+    table_clear: float = 0.0015  # m: grasp descents stop with the open pads this far above the table (< 0: off)
 
     @classmethod
     def load(cls, src=None) -> "ExpertParams":
@@ -193,11 +194,22 @@ class Expert:
         self._box = np.array([mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, b) for b in BOX_BODIES])
         self._base = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
         self._tool0 = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "tool0")
+        self._q_start = np.array(env.target, dtype=float).copy()  # an extra IK seed (see _seeds)
         self.lo = env.ctrl_range[:6, 0].copy()
         self.hi = env.ctrl_range[:6, 1].copy()
         self.grip = OPEN
         self.log: list[dict] = []
         self.events: list[tuple[int, str]] = []  # (step index, phase) for debugging and data labels
+
+    def _sync_scene(self, d) -> None:
+        """Copy the env's state into our own MjData before a collision check: joints and parts, and the mocap
+        bodies. The engine places the fixture by mocap (its per-episode pose, +-4 cm / +-15 deg); without this every
+        fixture check ran against the nominal fixture (a transfer chord swept the gripper through the real one)."""
+        src = self.env.data
+        d.qpos[:] = src.qpos
+        if self.m.nmocap and getattr(src, "mocap_pos", None) is not None and len(src.mocap_pos) == self.m.nmocap:
+            d.mocap_pos[:] = src.mocap_pos
+            d.mocap_quat[:] = src.mocap_quat
 
     def mark(self, phase: str) -> None:
         self.events.append((len(self.log), phase))
@@ -277,14 +289,125 @@ class Expert:
             goal = self.ik(pos, rot, seed)
         if goal is None:
             raise RuntimeError(f"IK failed for {np.round(pos, 3)}")
+        if not self.path_clear(start, goal):
+            # The joint-space chord sweeps the hand or arm through the fixture (a branch change after a sideways
+            # hole placement swung the gripper into it at 390 N, then a 0.603 m/s stop): turn the palm first,
+            # where the hand is and as high as it reaches, then travel.
+            palm, _ = self.fk(start)
+            for z in sorted({float(palm[2]), float(self.reachable_z(palm, rot) or palm[2])}, reverse=True):
+                for seed in self._seeds():
+                    mid = self.ik(np.array([palm[0], palm[1], z]), rot, seed)
+                    if mid is None or not self.path_clear(start, mid):
+                        continue
+                    end = self.ik(pos, rot, mid)
+                    if end is not None and self.path_clear(mid, end):
+                        self.mark("move: turn the palm first (the direct chord hits the fixture)")
+                        yield from self.move_q(mid, speed)
+                        yield from self.move_q(end, speed)
+                        return
         yield from self.move_q(goal, speed)
 
-    def approach(self, pos: np.ndarray, rot: np.ndarray, contact_stop: bool = True) -> Iterator[dict]:
-        """Come down fast to 3 cm above `pos`, then slowly the rest of the way (stopping on contact
-        unless the pads must reach the table anyway, as for a thin washer)."""
+    def path_clear(self, q0: np.ndarray, q1: np.ndarray, n: int = 24) -> bool:
+        """The straight joint-space path q0 -> q1 keeps the arm and gripper off the fixture (parts and table are
+        not checked: free-space transfers only)."""
+        q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
+        steps = max(2, min(n, int(np.max(np.abs(q1 - q0)) / 0.05) + 2))
+        for f in np.linspace(0.0, 1.0, steps)[1:]:
+            if not self._fixture_free(q0 + (q1 - q0) * f):
+                return False
+        return True
+
+    def _fixture_free(self, q: np.ndarray, margin: float = 0.003) -> bool:
+        d = self.d
+        self._sync_scene(d)
+        d.qpos[:6] = q
+        mujoco.mj_kinematics(self.m, d)
+        mujoco.mj_collision(self.m, d)
+        self._held_geoms()
+        robot = self._arm_geoms() | self._grip_g
+        for i in range(d.ncon):
+            c = d.contact[i]
+            g1, g2 = c.geom1, c.geom2
+            if c.dist >= margin or ((g1 in robot) == (g2 in robot)):
+                continue
+            other = g2 if g1 in robot else g1
+            if (self.m.geom(other).name or "").startswith("fixture"):
+                return False
+        return True
+
+    def grip_low_z(self, q: np.ndarray) -> float | None:
+        """Lowest world z of the gripper's collision geoms at arm joints q, fingers as they are now (box corners;
+        other shapes by their bounding sphere). None if the model has no gripper geoms."""
+        self._held_geoms()
+        if not self._grip_g:
+            return None
+        d = self.d
+        self._sync_scene(d)
+        d.qpos[:6] = q
+        mujoco.mj_kinematics(self.m, d)
+        low = math.inf
+        signs = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], float)
+        for g in self._grip_g:
+            c = d.geom_xpos[g]
+            if self.m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX:
+                r = d.geom_xmat[g].reshape(3, 3)
+                low = min(low, float(np.min(c[2] + (signs * self.m.geom_size[g]) @ r[2])))
+            else:
+                low = min(low, float(c[2] - self.m.geom_rbound[g]))
+        return low
+
+    def _clear_table(self, pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
+        """`pos` raised until the open pads at the end of the descent are table_clear above the table (z = 0).
+        Pressing the pads on the table gave 150-330 N of TCP force (a real-arm stop at 150 N): the servo is
+        stiff enough that the joint-lag contact stop never fires first."""
+        if self.p.table_clear < 0 or getattr(self, "_table_press_ok", False):
+            return pos
+        q = self.ik(pos, rot, self.env.target)
+        low = None if q is None else self.grip_low_z(q)
+        if low is None or low >= self.p.table_clear:
+            return pos
+        self.mark(f"descent raised {1000 * (self.p.table_clear - low):.1f} mm: pads off the table")
+        return pos + np.array([0.0, 0.0, self.p.table_clear - low])
+
+    def approach(self, pos: np.ndarray, rot: np.ndarray, contact_stop: bool = True,
+                 slow_zone: float | None = None) -> Iterator[dict]:
+        """Come down fast to `slow_zone` (default approach_slow_zone, 3 cm) above `pos`, then slowly the rest of the
+        way (stopping on contact unless the pads must reach the table anyway, as for a thin washer), never with the
+        pads on the table."""
+        if getattr(self, "_table_press_ok", False):  # bolt_standing_in_tray: the descent as it was (pads on the table)
+            p0, _ = self.fk(self.env.target)
+            mid = pos + (p0 - pos) * min(1.0, self.p.approach_slow_zone / max(1e-6, float(np.linalg.norm(p0 - pos))))
+            yield from self.line(mid, rot, self.p.approach_speed)
+            lag, self.p.contact_lag = self.p.contact_lag, CONTACT_LAG
+            try:
+                yield from self.line(pos, rot, self.p.near_speed, stop_on_contact=contact_stop)
+            finally:
+                self.p.contact_lag = lag
+            return
+        pos = self._clear_table(np.asarray(pos, float), rot)
+        zone = self.p.approach_slow_zone if slow_zone is None else slow_zone
         p0, _ = self.fk(self.env.target)
-        mid = pos + (p0 - pos) * min(1.0, self.p.approach_slow_zone / max(1e-6, float(np.linalg.norm(p0 - pos))))
+        mid = pos + (p0 - pos) * min(1.0, zone / max(1e-6, float(np.linalg.norm(p0 - pos))))
         yield from self.line(mid, rot, self.p.approach_speed)
+        if contact_stop:
+            # The servo still lags the fast segment, and that lag alone would read as a contact at once: wait while
+            # it shrinks. A lag that stops shrinking above contact_lag is a contact: stop there, don't press on.
+            # Bounded by the lag itself, not a step count: in the twin path (measured joints one step old) it reads
+            # 30-39 mrad here (task 28), as much as a real contact, and needs several steps to come down.
+            prev, flat = math.inf, 0
+            for _ in range(25):
+                lag = float(np.max(np.abs(self.env.data.qpos[:6] - self.env.target)))
+                if lag < 0.6 * self.p.contact_lag:  # far enough under the contact threshold to start
+                    break
+                flat = flat + 1 if lag > prev - 1e-4 else 0
+                if flat >= 2:  # stopped shrinking (two readings in a row)
+                    if lag > self.p.contact_lag:
+                        self.mark("contact stop")
+                        yield from self._emit(self.env.data.qpos[:6] - self.env.target, self.grip)
+                        return
+                    break
+                prev = lag
+                yield from self._emit(np.zeros(6), self.grip)
         yield from self.line(pos, rot, self.p.near_speed, stop_on_contact=contact_stop)
 
     def lift(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
@@ -448,7 +571,7 @@ class Expert:
     def fixture_clear(self, q: np.ndarray, margin: float = 0.006) -> bool:
         """At joint config q (gripper as it is now), no gripper geom within `margin` of the fixture."""
         d = self.d
-        d.qpos[:] = self.env.data.qpos
+        self._sync_scene(d)
         d.qpos[:6] = q
         mujoco.mj_kinematics(self.m, d)
         mujoco.mj_collision(self.m, d)
@@ -560,7 +683,7 @@ class Expert:
         """True when the arm capsules (by `margin`) and the gripper (by `grip_margin`) at q touch
         nothing but parts. Parts are ignored: the held one moves with the hand."""
         d = self.d
-        d.qpos[:] = self.env.data.qpos
+        self._sync_scene(d)
         d.qpos[:6] = q
         mujoco.mj_kinematics(self.m, d)
         mujoco.mj_collision(self.m, d)
@@ -593,7 +716,7 @@ class Expert:
 
     def pick_at(self, point: np.ndarray, yaw: float, width: float, min_pad_z: float = 0.008,
                 name: str | None = None, raise_: float | None = None,
-                yaw_step: float | None = None) -> Iterator[dict]:
+                yaw_step: float | None = None, slow_zone: float | None = None) -> Iterator[dict]:
         """Top-down grasp with the pad centre at `point`, fingers opening along `yaw`."""
         self.mark(f"pick {np.round(point, 3).tolist()}")
         rot = _top_down(self._yaw_near(yaw))
@@ -627,7 +750,8 @@ class Expert:
         yield from self.rise()
         yield from self.move(high, rot)
         yield from self.line(above, rot, self.p.retreat_speed)
-        yield from self.approach(np.array([point[0], point[1], palm_z]), rot, contact_stop=float(point[2]) > 0.006)
+        yield from self.approach(np.array([point[0], point[1], palm_z]), rot, contact_stop=float(point[2]) > 0.006,
+                                 slow_zone=slow_zone)
         self._record_grasp(name, np.array([point[0], point[1], palm_z]), rot)
         self._nut_aligned, self._regripped = None, False
         yield from self.gripper(CLOSED)
@@ -721,45 +845,57 @@ class Expert:
             why[reason] = why.get(reason, 0) + 1
 
         dzs = release_dz if isinstance(release_dz, (list, tuple)) else [release_dz]
-        for target_pos, rt, dz in ((p_, r_, z_) for z_ in dzs for p_, r_ in zip(positions, targets_r)):
-            if best is not None and dz > best[6]:
-                break  # a lower release already works
-            rp = rt @ r_rel.T
-            if rp[2, 2] > 0.2:  # palm approach axis pointing up: unreachable under the fixture
-                no("palm up")
-                continue
-            pp = np.asarray(target_pos) + np.array([0.0, 0.0, dz]) - rp @ p_rel
-            for seed in self._seeds():
-                q = self.ik(pp, rp, seed)
-                if q is None:
-                    no("ik release")
+        blocked = None  # the cheapest candidate whose way to its transfer pose crosses the fixture (last resort)
+        for dz in dzs:  # the lowest release height that works wins
+            group = []
+            for target_pos, rt in zip(positions, targets_r):
+                rp = rt @ r_rel.T
+                if rp[2, 2] > 0.2:  # palm approach axis pointing up: unreachable under the fixture
+                    no("palm up")
                     continue
-                if not self.arm_clear(q, grip_margin=-0.004):
-                    no(f"release hits {self.clash}")
-                    continue
-                pre = pp + np.array([0.0, 0.0, self.p.pre_place_offset])
-                q_pre = self.ik(pre, rp, q)
-                if q_pre is None:
-                    no("ik approach")
-                    continue
-                if not self.arm_clear(q_pre):
-                    no("collides at approach")
-                    continue
-                # A transfer pose above it, on the same IK branch, as high as reachable.
-                q_high = high = None
-                for z in (self.p.transit_z, 0.30, 0.26, 0.22):
-                    if z <= pre[2]:
-                        break
-                    h = np.array([pre[0], pre[1], z])
-                    qh = self.ik(h, rp, q_pre)
-                    if qh is not None and self.arm_clear(qh):
-                        q_high, high = qh, h
-                        break
-                if q_high is None:
-                    q_high, high = q_pre, pre
-                cost = float(np.sum(np.abs(q_high - env.target)))
-                if best is None or cost < best[0]:
-                    best = (cost, pp, rp, pre, high, q_high, dz, q, q_pre)
+                pp = np.asarray(target_pos) + np.array([0.0, 0.0, dz]) - rp @ p_rel
+                for seed in self._seeds():
+                    q = self.ik(pp, rp, seed)
+                    if q is None:
+                        no("ik release")
+                        continue
+                    if not self.arm_clear(q, grip_margin=-0.004):
+                        no(f"release hits {self.clash}")
+                        continue
+                    pre = pp + np.array([0.0, 0.0, self.p.pre_place_offset])
+                    q_pre = self.ik(pre, rp, q)
+                    if q_pre is None:
+                        no("ik approach")
+                        continue
+                    if not self.arm_clear(q_pre):
+                        no("collides at approach")
+                        continue
+                    # A transfer pose above it, on the same IK branch, as high as reachable.
+                    q_high = high = None
+                    for z in (self.p.transit_z, 0.30, 0.26, 0.22):
+                        if z <= pre[2]:
+                            break
+                        h = np.array([pre[0], pre[1], z])
+                        qh = self.ik(h, rp, q_pre)
+                        if qh is not None and self.arm_clear(qh):
+                            q_high, high = qh, h
+                            break
+                    if q_high is None:
+                        q_high, high = q_pre, pre
+                    cost = float(np.sum(np.abs(q_high - env.target)))
+                    group.append((cost, pp, rp, pre, high, q_high, dz, q, q_pre))
+            group.sort(key=lambda c: c[0])
+            # The cheapest whose joint-space way to its transfer pose stays off the (real) fixture: a cheap low
+            # transfer pose over a bore swept the gripper through the fixture at 244 N.
+            best = next((c for c in group if self.path_clear(env.target, c[5])), None)
+            if best is not None:
+                break
+            if group:
+                no("way to the transfer pose hits the fixture")
+                blocked = blocked or group[0]
+        if best is None and blocked is not None:
+            self.mark("every placement's transfer crosses the fixture: taking the cheapest")
+            best = blocked
         if best is None:
             raise RuntimeError(f"no collision-free placement for {name} {why}")
         _, pp, rp, pre, high, q_high, _dz, q_rel, q_pre = best
@@ -794,12 +930,22 @@ class Expert:
             yield from self.move_q(q_known, self.p.slow_joint_speed)
 
     def _seeds(self) -> list[np.ndarray]:
+        """IK starts: the commanded joints and wrist flips of them, then the episode's start pose (and its wrist
+        flips). From a twisted arm (a sideways palm after a hole, a lay-down) the solver alone did not converge on
+        reachable far-side picks: 'IK failed for [0.834 -0.234 0.19]' at a nut the start pose reaches at once."""
         q = self.env.target.copy()
         seeds = [q]
         for j, turn in ((5, math.pi), (5, -math.pi), (3, math.pi / 2), (3, -math.pi / 2)):
             s = q.copy()
             s[j] += turn
             seeds.append(s)
+        q0 = getattr(self, "_q_start", None)
+        if q0 is not None and float(np.max(np.abs(q0 - q))) > 0.3:
+            seeds.append(q0.copy())
+            for turn in (math.pi, -math.pi):
+                s = q0.copy()
+                s[5] += turn
+                seeds.append(s)
         return seeds
 
     @staticmethod
@@ -812,21 +958,94 @@ class Expert:
         mujoco.mju_quat2Mat(r, np.asarray(quat, dtype=float))
         return r.reshape(3, 3)
 
-    def free_spot(self, near: np.ndarray) -> np.ndarray:
-        """A table point near `near`, on the spawn side (-y), clear of every part by 6 cm."""
-        env = self.env
+    def _fixture_footprint(self) -> list[tuple]:
+        """The fixture's collision geoms seen from above, where the episode put it: (centre xy, 2x2 axes, half sizes)
+        for its upright boxes, (centre xy, None, radius) for the rest. Empty for a model without a fixture."""
+        d = self.d
+        self._sync_scene(d)
+        mujoco.mj_kinematics(self.m, d)
+        out = []
+        for g in range(self.m.ngeom):
+            if not (self.m.geom(g).name or "").startswith("fixture") or not (self.m.geom_contype[g] or
+                                                                              self.m.geom_conaffinity[g]):
+                continue
+            r = d.geom_xmat[g].reshape(3, 3)
+            if self.m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX and abs(float(r[2, 2])) > 0.99:
+                out.append((d.geom_xpos[g][:2].copy(), r[:2, :2].copy(), self.m.geom_size[g][:2].copy()))
+            else:
+                out.append((d.geom_xpos[g][:2].copy(), None, float(self.m.geom_rbound[g])))
+        return out
+
+    @staticmethod
+    def _footprint_dist(p: np.ndarray, rects: list[tuple]) -> float:
+        """Horizontal distance from point p to the nearest fixture geom (0 inside one); inf without a fixture."""
+        best = math.inf
+        for c, ax, s in rects:
+            if ax is None:
+                best = min(best, max(0.0, float(np.linalg.norm(p - c)) - s))
+            else:
+                loc = np.abs(ax.T @ (p - c)) - s
+                best = min(best, float(np.linalg.norm(np.maximum(loc, 0.0))))
+        return best
+
+    def _spot_reachable(self, xy: np.ndarray, heights=(0.14, 0.22)) -> int:
+        """How many of six finger headings (0..150 deg) the hand can come straight down on at `xy` (top-down IK
+        at each of `heights`: the pads just over the table with today's grasps, and the hover above)."""
+        n = 0
+        for h in range(0, 180, 30):
+            rot = _top_down(math.radians(h))
+            ok = True
+            for z in heights:
+                if not any(self.ik(np.array([xy[0], xy[1], z]), rot, sd) is not None for sd in self._seeds()):
+                    ok = False
+                    break
+            n += ok
+        return n
+
+    def free_spot(self, near: np.ndarray, clear: float = 0.06, fixture_clear: float = 0.10) -> np.ndarray:
+        """A table point to set a part down and pick it up again, one the hand can come straight down on (top-down
+        IK for at least 5 of 6 finger headings) and clear of every other part by `clear`. The rings on the spawn
+        side come first (a fully general nearest-first search scored lower: 2733-2745 vs 2762/2820 on the 47 tasks,
+        753 vs 755/800 on the random set); if none qualifies, the nearest spot anywhere in the arm's working box that
+        is `fixture_clear` from the fixture's real footprint (a dropped part tumbles, the fingers need room)."""
+        near = np.asarray(near[:2], dtype=float)
         if hasattr(self.scene, "obstacle_xy"):
-            others = [p for p in self.scene.obstacle_xy() if np.linalg.norm(p - np.asarray(near[:2])) > 1e-3]
+            others = [p for p in self.scene.obstacle_xy() if np.linalg.norm(p - near) > 1e-3]
         else:
-            others = [self.scene.part_pose(n)[0][:2] for n in self.scene.part_names()]
+            others = [self.scene.part_pose(n)[0][:2] for n in self.scene.part_names()
+                      if np.linalg.norm(self.scene.part_pose(n)[0][:2] - near) > 1e-3]
+        rects = self._fixture_footprint()
+        # First the spots the expert has always used (rings around `near` on the spawn side, measured best on the
+        # 47 tasks and the random set), now only where the hand can really come down and clear of the real fixture;
+        # the general search below only when none of them qualifies.
         for r in (0.0, 0.05, 0.08, 0.11):
             for a in np.linspace(0, 2 * math.pi, 12, endpoint=False):
-                p = np.array([near[0] + r * math.cos(a), near[1] + r * math.sin(a)])
+                p = near + r * np.array([math.cos(a), math.sin(a)])
                 if p[1] > -0.20 or p[1] < -0.45 or not 0.5 < p[0] < 0.85:
                     continue
-                if all(np.linalg.norm(p - o) > 0.06 for o in others):
+                if any(np.linalg.norm(p - o) <= clear for o in others) or self._footprint_dist(p, rects) < 0.03:
+                    continue
+                if self._spot_reachable(p) >= 5:
                     return p
-        return np.asarray(near[:2], dtype=float)
+        self._sync_scene(self.d)
+        mujoco.mj_kinematics(self.m, self.d)
+        base = self.d.xpos[self._base][:2].copy()
+        best, best_n = None, -1
+        for r in (0.0, 0.03, 0.06, 0.09, 0.12, 0.16, 0.20, 0.25, 0.30):
+            k = max(1, int(round(2 * math.pi * r / 0.03)))
+            for a in np.linspace(0, 2 * math.pi, k, endpoint=False):
+                p = near + r * np.array([math.cos(a), math.sin(a)])
+                rel = p - base
+                if not (0.33 <= rel[0] <= 0.90 and -0.55 <= rel[1] <= 0.40):  # table in front of the base, in the box
+                    continue
+                if self._footprint_dist(p, rects) < fixture_clear or any(np.linalg.norm(p - o) < clear for o in others):
+                    continue
+                n = self._spot_reachable(p)
+                if n >= 5:
+                    return p
+                if n > best_n:
+                    best, best_n = p, n
+        return best if best is not None else near
 
     # ------------------------------------------------------------ fixture goals
 
@@ -838,10 +1057,35 @@ class Expert:
         top, bottom = (pts["tip"], pts["head"]) if pts["tip"][2] > pts["head"][2] else (pts["head"], pts["tip"])
         axis = top - bottom
         axis /= np.linalg.norm(axis)
+        yaw = math.atan2(axis[1], axis[0]) + math.pi / 2
+        # Near its top end, but low enough that the open hand clears the fixture: a bolt leaning on the fixture
+        # gripped 12 mm from its top put a finger link on the fixture blocks (190-260 N TCP force, task 13 item 4).
         grasp = top - axis * 0.012
-        yield from self.pick_at(grasp, math.atan2(axis[1], axis[0]) + math.pi / 2, part.across_flats, name=name)
+        span = float(np.linalg.norm(top - bottom))
+        rot_g = _top_down(self._yaw_near(yaw))
+        for off in (0.012, 0.02, 0.028, 0.036, 0.044):
+            if off > 0.7 * span:
+                break
+            g = top - axis * off
+            pz = grasp_palm_z(float(g[2]), part.across_flats, 0.008, self.p.grasp_raise)
+            qs = [self.ik(np.array([g[0], g[1], pz + dz]), rot_g, self.env.target) for dz in (0.0, 0.02, 0.04, 0.06, 0.08)]
+            if all(q is not None and self.fixture_clear(q) for q in qs):  # the whole way down, not just the grasp
+                grasp = g
+                break
+        # leaning against the fixture: the open fingers can meet its blocks on the way down, so all of it slowly
+        # (no grasp offset clears it for an M16 propped on the fixture); stop at half the joint lag (0.01 rad, ~60 N
+        # at this servo's stiffness instead of 120-170 N), at half the speed so the lag can't overshoot in one step
+        near_fixture = abs(float(axis[2])) < 0.95
+        saved = (self.p.contact_lag, self.p.near_speed)
+        if near_fixture:
+            self.p.contact_lag, self.p.near_speed = 0.01, 0.5 * self.p.near_speed
+        try:
+            yield from self.pick_at(grasp, yaw, part.across_flats, name=name,
+                                    slow_zone=self.p.approach_dz if near_fixture else None)
+        finally:
+            self.p.contact_lag, self.p.near_speed = saved
         # Hold it tilted with its low end just over the table and let go: it falls over flat. Let go a bolt
-        # length further from the fixture (+y) than the spawn edge: one that started propped against the
+        # length further from the fixture (-y) than the spawn edge: one that started propped against the
         # fixture wall falls back against it otherwise and stays leaning (seed 107: 'palm up' x60).
         near = self.scene.part_pose(name)[0].copy()
         near[1] = min(near[1], -0.21 - part.length)
@@ -1006,6 +1250,10 @@ class Expert:
         pos, quat = self.scene.seated_pose(goal)
         base = self._quat_mat(quat)
         upright = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 24, endpoint=False)]
+        # Its picks keep the pads on the table as before: a raised (or tilted, pick_leaning) grip holds the bolt
+        # higher in the hand and the upright release by the fixture wall then has no clear pose (7/60 lost). Its
+        # force was low anyway (4/60 over 150 N for M24, 0/60 for M30, seeds 100-129).
+        self._table_press_ok = True
         top = self.scene.seat(goal.seat).floor_z + part.head_height + part.length  # tip height once standing
         if abs(float(axis[2])) < 0.3 and top < 0.115:
             # Lying flat and shorter than the fixture beside the tray (M24, not M30): a top-down grasp holds it
@@ -1020,6 +1268,7 @@ class Expert:
             grip = pts["tip"] + (pts["head"] - pts["tip"]) / np.linalg.norm(pts["head"] - pts["tip"]) * 0.015
             yield from self.pick_at(grip, math.atan2(axis[1], axis[0]) + math.pi / 2, part.diameter * 1.5,
                                     name=name)
+        self._table_press_ok = False
         try:
             yield from self.place_pose(name, pos, upright, release_dz=list(self.p.release_standing),
                                        open_width=part.diameter * 1.5)
