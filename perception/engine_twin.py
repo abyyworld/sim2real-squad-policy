@@ -492,6 +492,9 @@ class EngineTwinPlanner:
         self.seats_done: set = set()  # holes / pockets those goals filled
         self._measured: set = set()  # parts a rebuild has just placed from a look: no second look
         self._laid_down: set = set()  # bolts our own lay-down has moved: the look searches wider for them
+        self.verify = os.environ.get("RC_TWIN_VERIFY", "1") not in ("0", "off", "no")  # look at a pocket after the release
+        self._reseats: dict = {}  # seat -> times a part was placed again after the seat check
+        self._seat_seen = None
         self._absent = False
         # RC_TWIN_LOOK: "auto" looks before every goal except "anywhere in the tray" ones (loose tolerance,
         # not worth the steps), "all" before every goal, "0" never. Default auto; all with RC_MOTION=1, whose
@@ -572,6 +575,12 @@ class EngineTwinPlanner:
                         if self._blocked >= 1:
                             raise _Diverged(f"arm held back: joints {self.max_sync_err:.3f} rad off the twin's")
                         yield a
+                    kind = self.twin.env.task.part(goal.part).part.shape
+                    if self.verify and goal.seat and goal.seat != "tray" and not goal.on and kind in ("nut", "washer") \
+                            and self._reseats.get(goal.seat, 0) < 1:
+                        if (yield from self._checked(self._verify_seat(goal))):
+                            self._reseats[goal.seat] = self._reseats.get(goal.seat, 0) + 1
+                            continue  # the goal stays first: the expert picks the part off the seat and places it again
                     self.parts_done.add(goal.part)
                     if goal.seat and goal.seat != "tray":
                         self.seats_done.add(goal.seat)
@@ -610,8 +619,13 @@ class EngineTwinPlanner:
             yield from self._hold(1)
 
     def _checked(self, gen):
-        """Actions of one of our own steps, under the same watch as the expert's goal actions."""
-        for a in gen:
+        """Actions of one of our own steps, under the same watch as the expert's goal actions; the step's
+        return value is passed on."""
+        while True:
+            try:
+                a = next(gen)
+            except StopIteration as stop:
+                return stop.value
             if self._diverged >= 2:
                 raise _Diverged(f"measured gripper {self.grip_err:+.2f} off the twin's")
             if self._blocked >= 1:
@@ -677,8 +691,6 @@ class EngineTwinPlanner:
 
         ex, env = self.expert, self.twin.env
         try:
-            from perception.fk import wrist_camera
-
             part = env.task.part(name).part
             pos, R = env.part_pose(name)
             if pos[2] > 0.08:
@@ -691,32 +703,96 @@ class EngineTwinPlanner:
             else:
                 nrm = R[:, 2]
                 yaw = math.atan2(R[1, 0], R[0, 0]) if abs(nrm[2]) > 0.7 else math.atan2(nrm[1], nrm[0]) + math.pi / 2
-            rot = E._top_down(ex._yaw_near(yaw))
-            z = ex.reachable_z(pos[:2], rot)
-            if z is None:
-                return False
-            q1 = next((q for q in (ex.ik(np.array([pos[0], pos[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
-            if q1 is None:
-                return False
-            off = wrist_camera(q1).pos[:2] - pos[:2]  # camera relative to the palm, for this hand heading
-            target = None
-            for frac in (1.0, 0.6, 0.0):
-                xy = pos[:2] - frac * off
-                zz = ex.reachable_z(xy, rot)
-                if zz is not None:
-                    target = np.array([xy[0], xy[1], zz])
-                    break
-            if target is None:
-                return False
-            palm, prot = ex.fk(env.target)
-            if palm[2] < E.SAFE_Z - 0.01:
-                yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
-            yield from ex.move(target, rot)
-            yield from self._flush_motion()
-            return True
+            return (yield from self._look_from_above(pos[:2], yaw))
         except Exception as exc:
             _log(f"look at {name} skipped ({exc!r})")
             return False
+
+    def _look_from_above(self, xy, yaw: float):
+        """The moves that bring the wrist camera straight over table point `xy`, at the transfer height, the
+        hand turned to `yaw`. Returns False (no actions) when the point cannot be reached."""
+        import data.expert as E
+        from perception.fk import wrist_camera
+
+        ex, env = self.expert, self.twin.env
+        xy = np.asarray(xy, float)[:2]
+        rot = E._top_down(ex._yaw_near(yaw))
+        z = ex.reachable_z(xy, rot)
+        if z is None:
+            return False
+        q1 = next((q for q in (ex.ik(np.array([xy[0], xy[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
+        if q1 is None:
+            return False
+        off = wrist_camera(q1).pos[:2] - xy  # camera relative to the palm, for this hand heading
+        target = None
+        for frac in (1.0, 0.6, 0.0):
+            p2 = xy - frac * off
+            zz = ex.reachable_z(p2, rot)
+            if zz is not None:
+                target = np.array([p2[0], p2[1], zz])
+                break
+        if target is None:
+            return False
+        palm, prot = ex.fk(env.target)
+        if palm[2] < E.SAFE_Z - 0.01:
+            yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+        yield from ex.move(target, rot)
+        yield from self._flush_motion()
+        return True
+
+    # ---------------------------------------------------------------- did it really seat?
+    def _verify_seat(self, goal):
+        """A nut or washer was released into a pocket / over a hole in the twin. Look straight down at the seat:
+        when the part is there but off-centre, or a nut's flats are off the pocket's (it sits corner-on on the
+        rim, where the judge does not count it), put it in the twin where it really is and return True: the
+        expert then picks it off the seat and places it again. Returns False when it looks right or is not seen."""
+        env = self.twin.env
+        part = env.task.part(goal.part).part
+        seat = env.seats[goal.seat]
+        _, rot = self.expert.fk(env.target)
+        if not (yield from self._look_from_above(np.asarray(seat.xy, float), math.atan2(rot[1, 1], rot[0, 1]))):
+            return False
+        self._seat_seen = None
+        yield (LOOK, ("seat", goal.part, goal.seat))
+        seen = self._seat_seen
+        if not seen or not seen["off"]:
+            return False
+        yaw = seen["yaw"] if seen["yaw"] is not None else math.atan2(env.part_pose(goal.part)[1][1, 0],
+                                                                      env.part_pose(goal.part)[1][0, 0])
+        self.twin.move_part(goal.part, np.array([seen["xy"][0], seen["xy"][1], seat.top_z + 0.5 * part.thickness + 0.001]),
+                            self.twin.tt._yaw_quat(yaw))
+        return True
+
+    def _look_seat(self, obs: dict, name: str, seat_id: str) -> None:
+        self._seat_seen = None
+        try:
+            from perception.estimator import decode_image
+            from perception.wrist_look import measure_part
+
+            tw, env = self.twin, self.twin.env
+            part = env.task.part(name).part
+            seat = env.seats[seat_id]
+            dims = dict(shape=part.shape, across_flats=part.across_flats, thickness=part.thickness, length=part.length,
+                        head_height=part.head_height, outer_diameter=getattr(part, "outer_diameter", 0.0))
+            why: list = []
+            base = seat.floor_z if seat.kind == "hex_pocket" else seat.top_z
+            m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], tw.kit_of[name], dims,
+                             seat.xy, "flat", why=why, max_shift=0.03, z_base=float(base))
+            if m is None or m["state"] != "flat":
+                _log(f"action {self.steps}: seat check {name} in {seat_id}: not seen ({'; '.join(why[-2:])})")
+                return
+            dxy = float(np.linalg.norm(np.asarray(m["pos"][:2]) - np.asarray(seat.xy, float)))
+            turn = 0.0
+            if part.shape == "nut" and seat.kind == "hex_pocket" and "flat_yaw" in m:
+                step = math.pi / 3  # seated, a flat's normal lies at flat_normal_yaw - 90 + 30 deg, modulo 60
+                turn = (m["flat_yaw"] - (seat.flat_normal_yaw - math.pi / 2 + math.pi / 6) + step / 2) % step - step / 2
+            limit = 0.004 if seat.kind == "hex_pocket" else 0.005
+            off = dxy > limit or abs(turn) > math.radians(12.0)
+            self._seat_seen = {"off": off, "xy": [float(m["pos"][0]), float(m["pos"][1])], "yaw": m.get("flat_yaw")}
+            _log(f"action {self.steps}: seat check {name} in {seat_id}: {1000 * dxy:.1f} mm off centre, flats "
+                 f"{math.degrees(turn):+.0f} deg -> {'NOT seated, placing it again' if off else 'seated'}")
+        except Exception as exc:
+            _log(f"action {self.steps}: seat check {name} failed ({exc!r})")
 
     def _flush_motion(self):
         """FastExpert queues its moves and sends them when something needs the arm there: send them now."""
@@ -863,7 +939,8 @@ class EngineTwinPlanner:
             p = type("Measured", (), {})()
             p.pos, p.axis, p.state, p.keypoints = m["pos"], m["axis"], m["state"], {}
             p.yaw = math.atan2(R[1, 0], R[0, 0])
-            if "flat_yaw" in m:  # the hexagon's flats, modulo 60 degrees: the turn nearest to the twin's yaw
+            if "flat_yaw" in m and os.environ.get("RC_TWIN_TEST_NOFLATS") != "1":  # (test hook: ignore the flats)
+                # the hexagon's flats, modulo 60 degrees: the turn nearest to the twin's yaw
                 step = math.pi / 3
                 p.yaw += (m["flat_yaw"] - p.yaw + step / 2) % step - step / 2
             new_pos, quat = part_start(tw.tt, part, p, tw.fixture)
@@ -1042,6 +1119,8 @@ class EngineTwinPlanner:
             what, self._waiting = self._waiting[1], False
             if what is None:
                 self._relook(obs)
+            elif isinstance(what, tuple):
+                self._look_seat(obs, what[1], what[2])
             else:
                 self._look_part(obs, what)
         if self.expert is not None:

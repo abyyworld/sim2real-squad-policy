@@ -495,7 +495,7 @@ def with_text_goals(scene, obs: dict[str, Any]):
     # For the arm twin's survey of uncertain parts (perception/twin.py): the same reading again, on the parts
     # as a close look has corrected them.
     scene.image_targets = image
-    scene.reread_goals = lambda parts: read_goals(parts, image, instruction)
+    scene.reread_goals = lambda parts: read_goals(parts, image, instruction, tray_xy=tray[:2] if tray else None)
     if text:
         text = _which_part_from_image(text, scene.targets, instruction)
         text = _keep_image_seats(text, scene.targets)

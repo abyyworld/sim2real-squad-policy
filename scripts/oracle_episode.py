@@ -53,6 +53,11 @@ def main() -> None:
     from rc_engine.tasks import tabletop
 
     os.environ.setdefault("RC_ORACLE_PROFILES", args.profile)
+    if args.profile == "eval":  # the wider variation profile ships with our task packs
+        from rc_engine.tasks import variation
+
+        if not args.packs or variation.load_eval_profile(Path(args.packs)) is None:
+            raise SystemExit("--profile eval needs --packs <repo>/data/tasks (profiles/eval.json)")
     policy = Sim2RealPolicy()
     policy.load()
     for task in [t for t in args.task.split(",") if t]:

@@ -131,13 +131,15 @@ def _reach(dims: dict) -> float:
 
 def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
                  exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None,
-                 kits: dict | None = None, max_shift: float = MAX_SHIFT) -> dict | None:
+                 kits: dict | None = None, max_shift: float = MAX_SHIFT, z_base: float = 0.0) -> dict | None:
     """See the module docstring. `why` (a list) receives the reasons when the result is None. Two brightness
     levels: the strict one keeps neighbours apart, the loose one keeps a dim threaded shank in one piece.
     The blobs are taken nearest first: the part is the nearest blob that passes as a part of this kind.
     `kits` ({kit_id: dims} of what it could be): at this range the SIZE is unambiguous (bolts are 60 / 85 /
     119 mm long, nuts 36 / 46 / 55 mm across flats), so when that blob does not fit `kit_id` (off by more than
-    12 %) and fits another kit part of the same shape within 6 %, the result carries that part's "kit_id"."""
+    12 %) and fits another kit part of the same shape within 6 %, the result carries that part's "kit_id".
+    `z_base`: the height of the surface the part lies on (0 = the table; a seat's floor or the block's top for
+    a part on the fixture), so its blob is scaled at the right distance; flat parts only then."""
     why = why if why is not None else []
     state = (state or "").lower()
     if dims["shape"] == "bolt" and state == "leaning":
@@ -158,18 +160,20 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
     for level in (45.0, 30.0):
         cands = []
         for b in _blob_candidates(_mask(rgb, exclude, level)):
-            dist = float(np.linalg.norm(_plane_points(cam, b["u"], b["v"], _z_mid(dims)).mean(0) - believed))
+            dist = float(np.linalg.norm(_plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)).mean(0) - believed))
             if dist < reach:
                 cands.append((dist, b))
         seen = seen or bool(cands)
         for _, b in sorted(cands, key=lambda c: c[0]):
-            own = _fit(cam, b, _plane_points(cam, b["u"], b["v"], _z_mid(dims)), dims, believed, _z_mid(dims), axis_hint, why, max_shift)
+            own = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)), dims, believed,
+                       z_base + _z_mid(dims), axis_hint, why, max_shift)
             own_err = _size_error(own, dims) if own is not None else 9.9
             if own is not None and own_err <= 0.12:
                 return own
             best = None
             for kid, d in others:
-                m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], _z_mid(d)), d, believed, _z_mid(d), axis_hint, [], max_shift)
+                m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(d)), d, believed,
+                         z_base + _z_mid(d), axis_hint, [], max_shift)
                 if m is not None:
                     err = _size_error(m, d)
                     if best is None or err < best[0]:
