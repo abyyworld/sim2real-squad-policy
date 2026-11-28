@@ -217,7 +217,7 @@ class EstimatedScene:
             cands = [n for n in self._parts if n.split("#")[0] == t["kit_id"] and n not in used]
             if cands and t.get("seat") in self.seats:
                 used.add(cands[0])
-                goals.append(Goal(part=cands[0], seat=t["seat"]))
+                goals.append(Goal(part=cands[0], seat=t["seat"], pose=str(t.get("pose") or "")))
         self.goals = tuple(goals)
 
     def part_names(self) -> list[str]:

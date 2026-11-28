@@ -2,7 +2,7 @@
 
 Per episode (keyed by episode_id) a background producer builds a planner from the first observation
 (policy/sources.py) and keeps an action queue filled ahead of the arm. /act never computes a plan:
-  - it takes up to CHUNK (16) queued actions, waiting at most RC_WAIT_MS (default 80 ms) for the first,
+  - it takes up to CHUNK (16) queued actions, waiting at most RC_WAIT_MS (default 40 ms) for the first,
     so every reply fits the real arm's 100 ms limit; with nothing queued it sends a 1-step hold;
   - it tracks the commanded target itself (step-0 proprio.joint_pos + every delta sent) and holds while
     the arm lags more than TRACK_GUARD rad (the real runner fails at 0.25), re-basing on the measured joints
@@ -49,7 +49,7 @@ for p in (ROOT, ROOT.parent):
 from . import safety, sources  # noqa: E402
 
 CHUNK = int(os.environ.get("RC_CHUNK", "16"))
-WAIT_S = float(os.environ.get("RC_WAIT_MS", "80")) / 1000.0
+WAIT_S = float(os.environ.get("RC_WAIT_MS", "40")) / 1000.0  # + decode/transport stays under the real arm's 100 ms
 AHEAD = 64  # actions the producer keeps queued
 MAX_DELTA = 0.049
 TRACK_GUARD = 0.15  # rad of lag between our commanded target and the measured joints
@@ -239,18 +239,3 @@ class Sim2RealPolicy(Policy):
                     del self.sessions[old.episode_id]
                 s = self.sessions[episode_id] = Session(episode_id, obs, self.mode, self.config)
             return s
-
-
-# ---------------------------------------------------------------------------------------- engine twin
-# Appended by perception/build_twin.py (task 18): every observation handed to a closed-loop planner says how
-# many planner actions the arm had applied when it was taken (holds are steps the planner never produced).
-_reply_before_stamp = Session.reply
-
-
-def _reply_stamped(self, step, joint_pos, obs=None):
-    if obs is not None and "_applied" not in obs:
-        obs["_applied"] = self.sent
-    return _reply_before_stamp(self, step, joint_pos, obs)
-
-
-Session.reply = _reply_stamped

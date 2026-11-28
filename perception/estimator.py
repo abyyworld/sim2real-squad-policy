@@ -76,7 +76,7 @@ def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tu
 class Estimator:
     """Keypoint network + geometry. weights_dir holds model.safetensors + config.json (perception/train.py)."""
 
-    def __init__(self, weights_dir: str | Path, device: str | None = None, threshold: float = 0.3):
+    def __init__(self, weights_dir: str | Path, device: str | None = None, threshold: float | None = None):
         import torch
         from safetensors.torch import load_file
 
@@ -90,7 +90,8 @@ class Estimator:
         self.model.load_state_dict(load_file(str(weights_dir / "model.safetensors")))
         self.model.to(self.device).eval()
         self.stride = int(cfg.get("stride", 4))
-        self.threshold = threshold
+        # kp v3 (task 09, P1 in coord/EXPERIMENTS.md): 0.5 + net_post.refine is the measured operating point
+        self.threshold = float(os.environ.get("RC_NET_THRESHOLD", "0.5")) if threshold is None else threshold
 
     def detect(self, images: dict[str, np.ndarray]) -> dict[str, list[tuple]]:
         import torch
@@ -110,6 +111,12 @@ class Estimator:
         found = self.detect(imgs)
         dets = {k[2:]: v for k, v in found.items() if k.startswith("s/")}
         gdets = {k[2:]: v for k, v in found.items() if k.startswith("g/")}
+        if os.environ.get("RC_NET_REFINE", "1") != "0":
+            # multi-view class vote + virtual wrist detections: without it v3 misses every wrist-hidden part
+            # and adds 2-3 spurious parts per episode (goal-kit id 99.2% public / 98.6% eval with it)
+            from .net_post import refine
+
+            dets = refine(dets, obs["proprio"]["joint_pos"], min_votes=float(os.environ.get("RC_NET_MIN_VOTES", "0.8")))
         return scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"])
 
 

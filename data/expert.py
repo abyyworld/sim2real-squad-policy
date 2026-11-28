@@ -727,8 +727,12 @@ class Expert:
         axis /= np.linalg.norm(axis)
         grasp = top - axis * 0.012
         yield from self.pick_at(grasp, math.atan2(axis[1], axis[0]) + math.pi / 2, part.across_flats, name=name)
-        # Hold it tilted with its low end just over the table and let go: it falls over flat.
-        spot = self.free_spot(self.scene.part_pose(name)[0])
+        # Hold it tilted with its low end just over the table and let go: it falls over flat. Let go a bolt
+        # length further from the fixture (+y) than the spawn edge: one that started propped against the
+        # fixture wall falls back against it otherwise and stays leaning (seed 107: 'palm up' x60).
+        near = self.scene.part_pose(name)[0].copy()
+        near[1] = min(near[1], -0.21 - part.length)
+        spot = self.free_spot(near)
         pos, rot = self.scene.part_pose(name)
         pts = self.scene.bolt_points(name)
         low_is_head = pts["head"][2] < pts["tip"][2]
@@ -843,6 +847,36 @@ class Expert:
                 dz = [0.003, 0.008]
         yield from self.place_pose(name, tpos, targets, release_dz=dz, open_width=width)
 
+    def pick_leaning(self, point: np.ndarray, yaw: float, width: float, toward: np.ndarray, name: str,
+                     tilt: float = math.radians(25)) -> Iterator[dict]:
+        """Grasp with the pad centre at `point` like pick_at, but the palm turned `tilt` about the finger axis so
+        the approach leans toward the horizontal direction `toward`. Falls back to pick_at if unreachable."""
+        d = np.array([toward[0], toward[1], 0.0])
+        d /= max(1e-9, float(np.linalg.norm(d)))
+        pad = np.array([point[0], point[1], max(float(point[2]) + self.p.grasp_raise, 0.008)])
+        for cand in (self._yaw_near(yaw), self._yaw_near(yaw) + math.pi):
+            r0 = _top_down(cand)
+            y = r0[:, 1]
+            phi = tilt if float(r0[:, 0] @ d) >= 0 else -tilt
+            k = np.array([[0, -y[2], y[1]], [y[2], 0, -y[0]], [-y[1], y[0], 0]])
+            rot = (np.eye(3) + math.sin(phi) * k + (1 - math.cos(phi)) * k @ k) @ r0
+            palm = pad - rot[:, 2] * pad_depth(width)
+            above = palm - rot[:, 2] * self.p.approach_dz
+            z_high = self.reachable_z(above, rot)
+            if z_high is None or any(self.ik(p_, rot, self.env.target) is None for p_ in (palm, above)):
+                continue
+            self.mark(f"pick leaning {np.round(point, 3).tolist()}")
+            yield from self.gripper(self.open_for(width), 4)
+            yield from self.rise()
+            yield from self.move(np.array([above[0], above[1], max(z_high, above[2])]), rot)
+            yield from self.line(above, rot, self.p.retreat_speed)
+            yield from self.approach(palm, rot, contact_stop=True)
+            self._record_grasp(name, palm, rot)
+            yield from self.gripper(CLOSED)
+            yield from self.lift(palm[:2], rot)
+            return
+        yield from self.pick_at(point, yaw, width, name=name)
+
     def bolt_standing_in_tray(self, goal) -> Iterator[dict]:
         """A bolt to stand on its head in the tray: grip near the tip, turn it head-down, set it down."""
         env = self.env
@@ -850,12 +884,23 @@ class Expert:
         part = self.scene.part_spec(name)
         pts = self.scene.bolt_points(name)
         axis = pts["axis"]
-        # Near the tip, so the fingers stay above the fixture block beside the tray when it stands in it.
-        grip = pts["tip"] + (pts["head"] - pts["tip"]) / np.linalg.norm(pts["head"] - pts["tip"]) * 0.015
-        yield from self.pick_at(grip, math.atan2(axis[1], axis[0]) + math.pi / 2, part.diameter * 1.5, name=name)
         pos, quat = self.scene.seated_pose(goal)
         base = self._quat_mat(quat)
         upright = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 24, endpoint=False)]
+        top = self.scene.seat(goal.seat).floor_z + part.head_height + part.length  # tip height once standing
+        if abs(float(axis[2])) < 0.3 and top < 0.115:
+            # Lying flat and shorter than the fixture beside the tray (M24, not M30): a top-down grasp holds it
+            # square across the fingers, so standing it needs a level palm ~7 cm over the table next to the fixture
+            # wall (IK fails, the pads hit fixture_box_18, or plane stops). Grasp 2.5 cm from the tip with the
+            # fingertips leaning 25 deg toward the head instead: the standing bolt is then held from above.
+            grip = pts["tip"] + (pts["head"] - pts["tip"]) / np.linalg.norm(pts["head"] - pts["tip"]) * 0.025
+            yield from self.pick_leaning(grip, math.atan2(axis[1], axis[0]) + math.pi / 2, part.diameter * 1.5,
+                                         pts["head"] - pts["tip"], name)
+        else:
+            # Near the tip, so the fingers stay above the fixture block beside the tray when it stands in it.
+            grip = pts["tip"] + (pts["head"] - pts["tip"]) / np.linalg.norm(pts["head"] - pts["tip"]) * 0.015
+            yield from self.pick_at(grip, math.atan2(axis[1], axis[0]) + math.pi / 2, part.diameter * 1.5,
+                                    name=name)
         try:
             yield from self.place_pose(name, pos, upright, release_dz=list(self.p.release_standing),
                                        open_width=part.diameter * 1.5)

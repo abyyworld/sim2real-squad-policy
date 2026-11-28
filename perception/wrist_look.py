@@ -171,7 +171,8 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
     if b["edge"]:
         why.append(f"blob {out['blob_mm']} mm cut by the image border")
         return None  # its centre would be biased
-    if shape == "bolt" and length < 0.75 * full and width > 0.7 * length and 0.75 * af <= length <= 1.45 * af:
+    if shape == "bolt" and length < 0.75 * full and width > 0.7 * length and 0.75 * af <= length <= 1.45 * af \
+            and hole < 0.12:  # no hole: a ring this size is a washer, not a bolt seen end-on
         # A round blob the size of the head: the bolt stands on its head (seen from straight above).
         hh = float(dims["head_height"])  # the outline is the head, at about its own height
         c = _plane_points(cam, b["u"], b["v"], hh).mean(0)

@@ -308,6 +308,14 @@ def _estimator_load(weights: Path, config: dict | None = None) -> None:
             _DETECTOR = "none"
             return
         _log(f"estimate: detector {_DETECTOR}")
+        if _DETECTOR == "classical+w3joe":  # first load + inference is 15-20 s on CPU: do it here, not in the first /act
+            t0 = time.monotonic()
+            try:
+                from perception.w3joe_detector import warmup
+
+                _log(f"estimate: w3joe detector warm {warmup()} in {time.monotonic() - t0:.1f} s")
+            except Exception as exc:  # the classical size model classifies alone without it
+                _log(f"estimate: w3joe warmup failed ({exc!r})")
         return
     try:
         from perception.estimator import Estimator  # vendored into the public repo
@@ -368,10 +376,34 @@ def with_text_goals(scene, obs: dict[str, Any]):
         _log(f"text goals failed ({exc!r}); keeping the goal-image targets")
         return scene
     if text:
+        text = _which_part_from_image(text, scene.targets, obs.get("instruction") or "")
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
              f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
         scene.targets = text
     return scene
+
+
+def _which_part_from_image(text: list[dict], image: list[dict], instruction: str) -> list[dict]:
+    """"Set the bolt down in the tray" does not say WHICH bolt, and clutter bolts lie on the table: the text
+    parser then took a clutter M16 for the task's M30 (bolt_to_tray seed 500: 0 points). When the instruction
+    does not name the text target's size and the goal views show another part of the same kind going to the
+    same seat, the goal views decide which part; the text still decides the goal set and its order."""
+    import re
+
+    out, used = [], set()
+    for t in text:
+        m = re.match(r"(bolt|nut|washer)_m(\d+)", str(t["kit_id"]))
+        t = dict(t)
+        if m and not re.search(rf"\bm\s*{m.group(2)}\b", instruction, re.I):
+            alt = next((i for i in image or [] if i.get("seat") == t["seat"] and i.get("kit_id") != t["kit_id"]
+                        and str(i.get("kit_id", "")).startswith(m.group(1) + "_") and i["kit_id"] not in used), None)
+            same = any(i.get("seat") == t["seat"] and i.get("kit_id") == t["kit_id"] for i in image or [])
+            if alt is not None and not same:
+                _log(f"text goal {t['kit_id']} -> {t['seat']}: size not named, goal views show {alt['kit_id']}")
+                t["kit_id"] = alt["kit_id"]
+        used.add(t["kit_id"])
+        out.append(t)
+    return out
 
 
 class EstimatePlanner:
@@ -526,28 +558,3 @@ class SmolVLAPlanner:
             self.target = self.target + delta
             out.append({"values": delta.tolist(), "gripper": float(np.clip(row[6] / 0.8, 0.0, 1.0))})
         return out
-
-
-# ---------------------------------------------------------------------------------------- engine twin
-# Appended by perception/build_twin.py (task 18): estimate mode -> EngineTwinPlanner (the organisers' engine,
-# vendored as rc_twin_engine, rebuilt from the scene estimate) unless RC_TWIN / policy.json "twin" says "arm".
-_start_before_twin = EstimatePlanner.start.__func__
-
-
-def _twin_start(cls, obs: dict[str, Any], config: dict) -> Planner:
-    if (os.environ.get("RC_TWIN") or str((config or {}).get("twin") or "") or "engine").lower() != "engine":
-        return _start_before_twin(cls, obs, config)
-    t0 = time.monotonic()
-    scene = estimate_scene(obs)
-    if scene is None:
-        return HoldPlanner()
-    _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
-         f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
-    try:
-        from perception.engine_twin import EngineTwinPlanner
-    except ImportError as exc:
-        raise RuntimeError(f"perception.engine_twin is not importable: {exc}") from exc
-    return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
-
-
-EstimatePlanner.start = classmethod(_twin_start)
