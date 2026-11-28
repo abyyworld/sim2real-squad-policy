@@ -12,10 +12,10 @@ is a known cyan solid standing on the table, and a resting part's centre can onl
 2. Parts: bright, unsaturated blobs on the table (not cyan, not the gripper), measured on the table plane:
    width across the blob and its height (the footprint stretches away from the camera by h * tan(view angle)).
    Size + height + shape pick the kit class; bolts also get head and tip (the wider end is the head).
-3. Goal views: the goal wrist view (GOAL_Q) with the start's fixture: a part in a seat is a non-cyan blob on
-   the seat's mouth; the seat names the class (bore_m16 -> bolt_m16x50, hex_m30 -> nut_m30). Detections are
-   placed on the seat axis in the goal wrist view and, through the nominal side cameras (which the estimator
-   keeps when the side views carry no fixture detections), in the side views, as targets_from_goal expects.
+3. Goal views (perception/classical_goals.py): every occupied bore / pocket in the goal wrist + calibrated right
+   views (bolt, nut, washer over a hole, bolt through a washer), tray parts (the start parts that moved),
+   standing pose and washer-on-bolt from the instruction, in the instruction's order. The targets go into the
+   SceneEstimate directly (refine_scene): [{kit_id, seat, on, pose, conf, order}].
 """
 
 from __future__ import annotations
@@ -792,6 +792,9 @@ def refine_scene(scene, info: dict, max_dist: float = 0.05):
         p.state = b["state"]
         p.keypoints = {**p.keypoints, "head": [float(x) for x in b["head"]], "tip": [float(x) for x in b["tip"]],
                        "centre": [float(x) for x in b["centre"]]}
+    if "targets" in info:  # the classical goal reader's targets (every seat, tray, on, pose, order)
+        scene.targets = [{k: t[k] for k in ("kit_id", "seat", "on", "pose", "conf", "order") if k in t}
+                         for t in info["targets"]]
     for n in info.get("nuts3d", []):
         cands = [p for p in scene.parts if p.kit_id == n["kit_id"]]
         if not cands:
@@ -827,70 +830,6 @@ def _seat_world(fx: dict) -> dict[str, np.ndarray]:
     return {n[len("seat_"):]: p for n, p in zip(names, w)}
 
 
-def seat_occupancy(rgb: np.ndarray, cam: Camera, fx: dict, exclude: np.ndarray | None = None,
-                   min_visible: float = 0.12) -> dict[str, float]:
-    """Fraction of grey (part) pixels on each bore / pocket mouth in a goal view; NaN when hidden."""
-    import cv2
-
-    hsv = cv2.cvtColor(_u8(rgb), cv2.COLOR_RGB2HSV)
-    grey = (hsv[..., 1] < 80) & (hsv[..., 2] > 80)
-    out = {}
-    ang = np.linspace(0, 2 * np.pi, 24, endpoint=False)
-    for seat, p in _seat_world(fx).items():
-        if seat not in SEAT_RADIUS:
-            continue
-        r = 0.7 * SEAT_RADIUS[seat]
-        ring = np.stack([p[0] + r * np.cos(ang), p[1] + r * np.sin(ang), np.full(24, p[2] + 0.008)], 1)
-        uv, ok = cam.project(ring)
-        m = np.zeros(grey.shape, np.uint8)
-        cv2.fillPoly(m, [np.round(uv).astype(np.int32)], 1)
-        m = m.astype(bool)
-        vis = m & ~exclude if exclude is not None else m
-        out[seat] = float(grey[vis].mean()) if m.sum() and vis.sum() > min_visible * m.sum() else float("nan")
-    return out
-
-
-def goal_targets(rgb: np.ndarray, cam: Camera, fx: dict, exclude: np.ndarray | None = None,
-                 min_occupied: float = 0.3) -> list[dict]:
-    """[{kit_id, seat, point (world), conf}] from the goal wrist view and the start's fixture pose.
-    Bores and pockets: the most occupied visible seat of each kind (if clearly occupied). When none is
-    visibly occupied but some are hidden by the gripper, the hidden one is taken (low confidence).
-    Tray: part blobs whose ray lands on the tray floor, classed like start parts."""
-    occ = seat_occupancy(rgb, cam, fx, exclude)
-    seats = _seat_world(fx)
-    out = []
-    for kind in ("bore", "hex"):
-        cands = {k: v for k, v in occ.items() if k.startswith(kind)}
-        seen = {k: v for k, v in cands.items() if not math.isnan(v)}
-        hidden = [k for k, v in cands.items() if math.isnan(v)]
-        if seen and max(seen.values()) >= min_occupied:
-            k = max(seen, key=seen.get)
-            out.append({"kit_id": SEAT_CLASS[k], "seat": k, "point": seats[k], "conf": min(1.0, 0.5 + seen[k])})
-        elif hidden and kind == "bore":
-            # No visible bore is full but the gripper hides some: resolved in detect() from the start scene
-            # (the hidden bore whose bolt is most likely among the start parts), only if a pocket is used too.
-            out.append({"kit_id": None, "seat": None, "hidden": hidden, "conf": 0.55, "point_of": seats})
-    # Tray: non-cyan, grey, lit blobs on the tray floor (its cyan is brighter than the parts).
-    import cv2
-
-    hsv = cv2.cvtColor(_u8(rgb), cv2.COLOR_RGB2HSV)
-    (xa, xb), (ya, yb) = TRAY_LOCAL
-    floor = _to_world(np.array([[xa, ya, 0.004], [xb, ya, 0.004], [xb, yb, 0.004], [xa, yb, 0.004]]), *fx["pos"][:2], fx["yaw"])
-    uv, _ = cam.project(floor)
-    tray = np.zeros(hsv.shape[:2], np.uint8)
-    cv2.fillPoly(tray, [np.round(uv).astype(np.int32)], 1)
-    m = tray.astype(bool) & ~cyan_mask(rgb) & (hsv[..., 1] < 60) & (hsv[..., 2] > 80)
-    if exclude is not None:
-        m &= ~exclude
-    m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)).astype(bool)
-    zero = np.zeros(m.shape, np.float32)
-    for b in blobs(m, zero + 100, zero, None, min_area=25):
-        f = blob_features(b, cam)
-        out.append({"kit_id": None, "seat": "tray", "point": ray_plane(cam, np.array(f["uv"]), 0.015),
-                    "uv": f["uv"], "conf": 0.9, "cands": tray_candidates(f), "ll": class_loglik(f)})
-    return out
-
-
 _LYING_LEN = {}
 for (_c, _pose), (_m, _) in PART_MODEL.items():
     _LYING_LEN[_c] = max(_LYING_LEN.get(_c, 0.0), _m[0])
@@ -902,50 +841,7 @@ def tray_candidates(f: dict) -> list[str]:
     cands = [c for c, n in _LYING_LEN.items() if n >= 0.8 * f["len"]]
     if f["hole"] > 0.2:
         cands = [c for c in cands if c.startswith("washer")]
-    elif f["len"] > 75 and f["wid"] > 50 and f["hole"] < 0.08:
-        cands = [c for c in cands if c.startswith("bolt")]
     return cands or list(_LYING_LEN)
-
-
-def resolve_targets(targets: list[dict], parts: list[dict]) -> list[dict]:
-    """Fill in what the goal view alone left open, from the start parts: a tray part's class (the candidate
-    most likely present at the start) and a gripper-hidden bore (only when a pocket is used as well)."""
-    def present(c: str) -> float:  # how surely some start blob is this class (posterior, best blob)
-        return max((_softmax_score(p["ll"], c) for p in parts), default=0.0)
-
-    out = []
-    has_hex = any(t["seat"] and t["seat"].startswith("hex") for t in targets)
-    for t in targets:
-        if t["seat"] == "tray" and t.get("yolo_cls"):
-            t = dict(t, kit_id=t["yolo_cls"])
-        elif t["seat"] == "tray":
-            cands = t["cands"]
-            t = dict(t, kit_id=max(cands, key=lambda c: present(c) if parts else t["ll"][c]))
-        elif t["seat"] is None:
-            if not has_hex:
-                continue
-            seat = max(t["hidden"], key=lambda k: present(SEAT_CLASS[k]))
-            t = dict(t, seat=seat, kit_id=SEAT_CLASS[seat], point=t["point_of"][seat])
-        out.append(t)
-    return out
-
-
-def goal_detections(targets: list[dict], gcam: Camera, side_cams: dict[str, Camera]) -> dict[str, list[tuple]]:
-    """Goal-view detections that make perception.scene.targets_from_goal return `targets`: a seated part's
-    centre on its seat axis in the goal wrist view and in the side views (through the cameras the
-    estimator will use for them), a tray part's centre where it was seen in the goal wrist view."""
-    out: dict[str, list[tuple]] = {"wrist": [], **{v: [] for v in side_cams}}
-    for t in targets:
-        ch = INDEX[(t["kit_id"], "centre")]
-        if t["seat"] == "tray":
-            # targets_from_goal intersects the ray with the tray floor + the class's lowest resting height
-            out["wrist"].append((ch, float(t["uv"][0]), float(t["uv"][1]), t["conf"]))
-            continue
-        p = np.asarray(t["point"], float) + [0.0, 0.0, 0.01]
-        for view, cam in [("wrist", gcam), *side_cams.items()]:
-            uv, _ = cam.project(p[None])
-            out[view].append((ch, float(uv[0, 0]), float(uv[0, 1]), t["conf"]))
-    return out
 
 
 YOLO_WEIGHT = 30.0  # log-likelihood added per view for the class a learned detector box gives (x its conf)
@@ -976,19 +872,114 @@ def add_box_votes(parts: list[dict], boxes: dict[str, list[dict]]) -> None:
                 p.setdefault("boxes", {})[view] = (b["cls"], b["conf"])
 
 
+def goal_targets(rgb: np.ndarray, cam: Camera, fx: dict, exclude: np.ndarray | None = None,
+                 min_occupied: float = 0.3) -> list[dict]:
+    """What is in the fixture in ONE view (used by perception/engine_twin.py to see which targets are done):
+    [{kit_id, seat, point, conf}] for EVERY occupied bore / pocket (a washer over a hole and a bolt through it
+    are two entries) and one {kit_id: None, seat: "tray", uv, cands, ll} per part blob in the tray.
+    The full goal reader (several views, classes, order) is read_goal_targets."""
+    from . import classical_goals as G
+
+    seats = {k: v for k, v in _seat_world(fx).items() if k != "tray"}
+    ex = {"view": exclude} if exclude is not None else {}
+    out = G.read_seats(G.seat_measures({"view": rgb}, {"view": cam}, seats, ex), seats)
+    block = G.seat_block_mask(cam, out, np.asarray(rgb).shape[:2])
+    if exclude is not None:
+        block |= exclude
+    for it in G.tray_items(rgb, cam, fx, "wrist", block):
+        out.append({"kit_id": None, "seat": "tray", "point": np.r_[it["xy"], 0.015], "uv": it["uv"], "conf": 0.9,
+                    "cands": it["cands"], "ll": it["ll"]})
+    return out
+
+
+def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cams: dict[str, Camera], fx: dict | None,
+                      joint_pos, box_detector=None, instruction: str = "",
+                      nominal_side: dict[str, Camera] | None = None) -> list[dict]:
+    """SceneEstimate targets from the goal views (see perception/classical_goals.py)."""
+    from . import classical_goals as G
+    from .estimator import FIXTURE_NOMINAL as FN
+
+    fx = fx or FN
+    gcams = {"wrist": wrist_camera(GOAL_Q)}
+    if "right" in cams and "right" in goal_images:
+        gcams["right"] = cams["right"]  # the side cameras don't move between the start and the goal views
+    elif "right" in goal_images and nominal_side and "right" in nominal_side and fx is not FN:
+        cal = calibrate_side(goal_images["right"], nominal_side["right"], fx)  # start image failed: try the goal's
+        if cal is not None and cal[1] < 0.35:
+            gcams["right"] = cal[0]
+    ex = {"wrist": gripper_mask()}
+    for v in gcams:
+        if v != "wrist":
+            ex[v] = robot_mask(gcams[v], GOAL_Q)
+    seats = {k: v for k, v in _seat_world(fx).items() if k != "tray"}
+    imgs = {v: goal_images[v] for v in gcams}
+    targets = G.read_seats(G.seat_measures(imgs, gcams, seats, ex), seats)
+    # Goal parts are the start parts that are no longer where they started (clutter and decoys stay put).
+    goal_table = []
+    for v in gcams:
+        vex = gripper_mask(dilate=6) if v == "wrist" else ex[v]
+        goal_table += [f["xy"] for f in start_parts(imgs[v], gcams[v], exclude=vex, view=v)]
+    moved = [parts[i] for i in G.moved_parts(parts, goal_table)]
+    kinds = G.instruction_kinds(instruction)
+    pool = list(moved) if moved else list(parts)
+
+    def take(cls_prefix: str, exact: str | None = None) -> dict | None:
+        """The pool part most likely of this class (or kind); removed from the pool."""
+        c = [k for k in _ALL_CLASSES if (k == exact if exact else k.startswith(cls_prefix))]
+        if not pool or not c:
+            return None
+        best = max(pool, key=lambda p: max(_softmax_score(p["ll"], k) for k in c))
+        pool.remove(best)
+        return best
+
+    for t in targets:  # seats: bolts and nuts are named by their seat; a washer over a hole by the part that moved
+        if t["kit_id"].startswith("washer"):
+            w = take("washer")
+            if w is not None:
+                t["kit_id"] = max((k for k in _ALL_CLASSES if k.startswith("washer")), key=lambda k: w["ll"][k])
+        else:
+            take("", exact=t["kit_id"])
+    items = {v: G.tray_items(imgs[v], gcams[v], fx, v, ex.get(v) | G.seat_block_mask(gcams[v], targets, ex[v].shape))
+             for v in gcams}
+    votes = {}
+    if box_detector is not None and any(items.values()):
+        for v, its in items.items():
+            boxes = box_detector.detect(imgs[v])
+            for it in its:
+                bx = _match_box(it["uv"], boxes)
+                if bx is not None and bx["conf"] >= 0.5:
+                    votes[id(it)] = (bx["cls"], bx["conf"])
+    tray = G.read_tray(items, pool, kinds, votes)
+    targets += tray
+    pose = G.instruction_pose(instruction)
+    for t in targets:
+        if t["seat"] == "tray" and t["kit_id"].startswith("bolt") and pose:
+            t["pose"] = pose
+    if G.washer_on_bolt_asked(instruction) and not any(t["kit_id"].startswith("washer") for t in targets):
+        def best(prefix, among):
+            c = [c for c in _ALL_CLASSES if c.startswith(prefix)]
+            return max(c, key=lambda k: max((_softmax_score(p["ll"], k) for p in among), default=0.0))
+        targets.append({"kit_id": best("washer", moved or parts), "seat": "", "on": best("bolt", parts), "pose": "",
+                        "conf": 0.7})
+    return G.order_targets(targets, instruction)
+
+
 # ------------------------------------------------------------------ entry point
 
 
 def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | None, joint_pos,
            side_cams: dict[str, Camera] | None = None, part_views: tuple[str, ...] = ("wrist", "right"),
-           box_detector=None) -> tuple[dict[str, list[tuple]], dict[str, list[tuple]], dict]:
+           box_detector=None, instruction: str = "") -> tuple[dict[str, list[tuple]], dict[str, list[tuple]], dict]:
     """images / goal_images: view -> HxWx3 RGB (float 0..1 or uint8). Returns (dets, gdets, info) in the
     keypoint network's format for estimator.scene_from_detections.
     - Fixture from the wrist view; side cameras calibrated on it (silhouette fit from the nominal poses in
       side_cams); the fixture's keypoints are emitted in every calibrated view, so the estimator's PnP
       recovers the same side cameras.
     - Parts from the wrist and right views, fused, classes jointly with the goal's needs.
-    - Targets from the goal wrist view (seat occupancy, tray blobs).
+    - Targets from the goal wrist + calibrated side views (perception/classical_goals.py): every occupied
+      bore / pocket (bolt, nut, washer over a hole, bolt through a washer), tray parts, standing pose and washer
+      on a bolt from the instruction, in the instruction's order; info["targets"], written into the
+      SceneEstimate by refine_scene.
     - box_detector (optional, e.g. perception.w3joe_detector.get()): its boxes vote on every blob's class and
       name the tray parts of the goal view."""
     if side_cams is None:
@@ -1020,22 +1011,12 @@ def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | N
     if box_detector is not None:
         boxes_by_view = {v: box_detector.detect(images[v]) for v in views}
         add_box_votes(parts, boxes_by_view)
-    gdets: dict[str, list[tuple]] = {}
+    gdets: dict[str, list[tuple]] = {}  # targets go straight into the SceneEstimate (refine_scene), not via detections
     targets: list[dict] = []
     if goal_images and "wrist" in goal_images:
-        from .estimator import FIXTURE_NOMINAL as FN
-
-        gcam = wrist_camera(GOAL_Q)
-        raw = goal_targets(goal_images["wrist"], gcam, fx or FN, exclude=grip)
-        if box_detector is not None and any(t["seat"] == "tray" for t in raw):
-            gboxes = box_detector.detect(goal_images["wrist"])
-            for t in raw:
-                b = _match_box(t["uv"], gboxes) if t["seat"] == "tray" else None
-                if b is not None and b["conf"] >= 0.5:
-                    t["yolo_cls"] = b["cls"]
-        targets = resolve_targets(raw, parts)
-        gdets = goal_detections(targets, gcam, {v: c for v, c in used_side.items() if v in cams})
-    info["targets"] = [{k: v for k, v in t.items() if k in ("kit_id", "seat", "conf")} for t in targets]
+        targets = read_goal_targets(goal_images, parts, cams, fx, joint_pos, box_detector, instruction, side_cams)
+    info["targets"] = [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in t.items()
+                        if k in ("kit_id", "seat", "on", "pose", "conf", "order", "point")} for t in targets]
     labels = assign_classes(parts, [t["kit_id"] for t in targets])
     for v, d in part_detections(parts, labels, cams).items():
         dets.setdefault(v, []).extend(d)

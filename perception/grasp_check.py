@@ -28,6 +28,7 @@ threshold, RC_GRASP_RETRIES the retries per part.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from typing import Callable, Iterator
@@ -68,8 +69,8 @@ class GraspMissed(Exception):
         self.name, self.stage, self.reading = name, stage, reading
 
 
-def is_barrier(a: dict) -> bool:
-    return bool(a.get("barrier"))
+def is_barrier(a) -> bool:
+    return isinstance(a, dict) and bool(a.get("barrier"))
 
 
 def drain(gen: Iterator[dict], n: int, apply: Callable[[dict], None] | None = None) -> list[dict]:
@@ -203,8 +204,10 @@ def make_retry_expert(base=None):
         def __init__(self, env, scene=None, trust_planned_grasp: bool = False, *,
                      observe: Callable[[], dict | None] | None = None,
                      update_part: Callable[[str, np.ndarray, np.ndarray], None] | None = None,
-                     max_retries: int = MAX_RETRIES, empty_below: float = EMPTY_BELOW) -> None:
+                     max_retries: int = MAX_RETRIES, empty_below: float = EMPTY_BELOW,
+                     relook: Callable[[str], Iterator] | None = None) -> None:
             super().__init__(env, scene=scene, trust_planned_grasp=trust_planned_grasp)
+            self.relook = relook  # generator(name) -> True when it looked (the planner then updated the scene)
             self.observe = observe or (lambda: None)
             self.update_part = update_part
             self.max_retries = max_retries
@@ -248,29 +251,27 @@ def make_retry_expert(base=None):
                 return
             raise GraspMissed(name, stage, g)
 
-        # ---- wrapped primitives
-        def gripper(self, value: float, steps: int | None = None) -> Iterator[dict]:
-            if steps is None:
-                yield from super().gripper(value)
-            else:
-                yield from super().gripper(value, steps)
+        # ---- wrapped primitives (every override passes its arguments through untouched, so new expert
+        # arguments keep working)
+        def gripper(self, value: float, *args, **kwargs) -> Iterator[dict]:
+            yield from super().gripper(value, *args, **kwargs)
             if value == CLOSED and self._grasp is not None:
                 yield from self._check("close")
 
-        def lift(self, xy, rot) -> Iterator[dict]:
-            yield from super().lift(xy, rot)
+        def lift(self, *args, **kwargs) -> Iterator[dict]:
+            yield from super().lift(*args, **kwargs)
             if self._grasp is not None:
                 try:
                     yield from self._check("lift")
                 finally:
                     self._grasp = None
 
-        def pick(self, name: str) -> Iterator[dict]:
+        def pick(self, name: str, *args, **kwargs) -> Iterator[dict]:
             """The tray path's grasp (grasp point re-read from the scene on every try)."""
             for _ in range(2 * self.max_retries + 2):
                 self._grasp = name
                 try:
-                    yield from super().pick(name)
+                    yield from super().pick(name, *args, **kwargs)
                     return
                 except GraspMissed as miss:
                     self._grasp = None
@@ -278,12 +279,12 @@ def make_retry_expert(base=None):
                         yield from self.recover(miss)
                     except PoseChanged:
                         yield from self.lay_down(name)  # stands now: lay it flat (then looked at again)
-            yield from super().pick(name)
+            yield from super().pick(name, *args, **kwargs)
 
-        def pick_at(self, point, yaw, width, min_pad_z: float = 0.008, name: str | None = None,
-                    raise_: float | None = None) -> Iterator[dict]:
+        def pick_at(self, point, yaw, *args, **kwargs) -> Iterator[dict]:
+            name = _PICK_AT_SIG.bind(self, point, yaw, *args, **kwargs).arguments.get("name")
             if name is None:
-                yield from super().pick_at(point, yaw, width, min_pad_z, name, raise_)
+                yield from super().pick_at(point, yaw, *args, **kwargs)
                 return
             point = np.asarray(point, float)
             while True:
@@ -291,7 +292,7 @@ def make_retry_expert(base=None):
                 self._grasp = name
                 self._plan = point
                 try:
-                    yield from super().pick_at(point, yaw, width, min_pad_z, name, raise_)
+                    yield from super().pick_at(point, yaw, *args, **kwargs)
                     return
                 except GraspMissed as miss:
                     self._grasp = None
@@ -306,39 +307,27 @@ def make_retry_expert(base=None):
                              f"axis {np.round(rot1[:, 0], 2).tolist()} (was {np.round(rot0[:, 0], 2).tolist()})")
 
         # ---- goal routines start over when the part now rests differently
-        def _restartable(self, routine, goal) -> Iterator[dict]:
+        def _restartable(self, routine, goal, *args, **kwargs) -> Iterator[dict]:
             for _ in range(self.max_retries + 1):
                 try:
-                    yield from routine(goal)
+                    yield from routine(goal, *args, **kwargs)
                     return
                 except PoseChanged:
                     self.mark(f"restart {goal.part}")
-            yield from routine(goal)
+            yield from routine(goal, *args, **kwargs)
 
-        def bolt_to_hole(self, goal) -> Iterator[dict]:
-            yield from self._restartable(super().bolt_to_hole, goal)
+        def bolt_to_hole(self, goal, *args, **kwargs) -> Iterator[dict]:
+            yield from self._restartable(super().bolt_to_hole, goal, *args, **kwargs)
 
-        def flat_to_seat(self, goal) -> Iterator[dict]:
-            yield from self._restartable(super().flat_to_seat, goal)
+        def flat_to_seat(self, goal, *args, **kwargs) -> Iterator[dict]:
+            yield from self._restartable(super().flat_to_seat, goal, *args, **kwargs)
 
-        def bolt_standing_in_tray(self, goal) -> Iterator[dict]:
-            yield from self._restartable(super().bolt_standing_in_tray, goal)
+        def bolt_standing_in_tray(self, goal, *args, **kwargs) -> Iterator[dict]:
+            yield from self._restartable(super().bolt_standing_in_tray, goal, *args, **kwargs)
 
-        def free_spot(self, near) -> np.ndarray:
-            self._last_spot = super().free_spot(near)
+        def free_spot(self, *args, **kwargs) -> np.ndarray:
+            self._last_spot = super().free_spot(*args, **kwargs)
             return self._last_spot
-
-        def lay_down(self, name: str) -> Iterator[dict]:
-            """The expert's lay-down, then a look where it was let go: the arm-only twin has no physics to
-            say where the bolt came to rest."""
-            self._last_spot = None
-            yield from super().lay_down(name)
-            if self.update_part is None or not self.retries.get(name):
-                return
-            spot = self._last_spot if self._last_spot is not None else self.scene.part_pose(name)[0][:2]
-            seen = yield from self.look_at(name, np.array([spot[0], spot[1], 0.01]), radius=0.12)
-            if seen is not None:
-                self._apply_seen(name, seen)
 
         # ---- recovery
         def look_q(self, target: np.ndarray, rot: np.ndarray) -> np.ndarray | None:
@@ -421,15 +410,31 @@ def make_retry_expert(base=None):
             return bool(seen.get("upright")) != was_up
 
         def recover(self, miss: GraspMissed) -> Iterator[dict]:
-            """Open, rise, look at where the part should be, re-perceive it, update the scene. Raises
-            PoseChanged when it now rests differently (the goal routine starts over)."""
+            """Open, look at where the part should be, re-perceive it, update the scene. Raises PoseChanged
+            when it now rests differently (the goal routine starts over). The look is the planner's own
+            (`relook`, e.g. TwinPlanner's wrist look) when it has one; otherwise look_at + reperceive_part."""
             name = miss.name
             self.retries[name] = self.retries.get(name, 0) + 1
             self.mark(f"grasp retry {name} #{self.retries[name]}")
-            pos, _ = self.scene.part_pose(name)
+            part = self.scene.part_spec(name)
+            pos, rot = self.scene.part_pose(name)
+            was_up = part.shape == "bolt" and abs(float(rot[2, 0])) > 0.5
             _log(f"{miss}; retry {self.retries[name]}/{self.max_retries}")
             self.held = None  # the hand is empty: nothing to carry, nothing to drop
             yield from super().gripper(OPEN, 4)
+            looked = False
+            if self.relook is not None:
+                looked = yield from self.relook(name)
+            if looked:
+                pos1, rot1 = self.scene.part_pose(name)
+                now_up = part.shape == "bolt" and abs(float(rot1[2, 0])) > 0.5
+                if self.misses:
+                    self.misses[-1]["refound_mm"] = round(1000 * float(np.linalg.norm(pos1[:2] - pos[:2])), 1)
+                    self.misses[-1]["upright"] = now_up
+                    self.misses[-1]["seen"] = [round(float(x), 4) for x in pos1]
+                if now_up != was_up:
+                    raise PoseChanged(name)
+                return
             seen = yield from self.look_at(name, pos)
             if self.misses:
                 self.misses[-1]["refound_mm"] = None if seen is None else round(
@@ -443,6 +448,8 @@ def make_retry_expert(base=None):
             if self._apply_seen(name, seen):
                 raise PoseChanged(name)
 
+    _PICK_AT_SIG = inspect.signature(base.pick_at)
+    RetryExpert.__module__ = base.__module__
     return RetryExpert
 
 
@@ -471,22 +478,43 @@ def hold_at_barriers(gen: Iterator[dict], obs_seq: Callable[[], int], grip: Call
         yield a
 
 
+_BUILD_LOCK = __import__("threading").Lock()
+
+
 def _retry_twin_planner():
+    from . import twin
     from .twin import TwinPlanner
 
     class RetryTwinPlanner(TwinPlanner):
-        """perception/twin.py's TwinPlanner (its produce, measured grasps and release tracking unchanged) with
-        RetryExpert in place of the expert; the expert reads the newest observation."""
+        """perception/twin.py's TwinPlanner, unchanged, with RetryExpert as its expert: TwinPlanner builds it
+        (twin._expert_class swapped for the duration of __init__) and wires it exactly as the plain expert
+        (measured grasps, wrist look before goals and after lay-downs, _run, produce). A miss re-measures
+        the part with TwinPlanner's own look (_to_look + LOOK -> _look_part)."""
 
         def __init__(self, obs: dict, est) -> None:
-            super().__init__(obs, est)
             self.obs, self.obs_seq = obs, 0
-            self.expert = make_retry_expert()(self.env, scene=self.scene, trust_planned_grasp=True,
-                                              observe=lambda: self.obs,
-                                              update_part=estimated_scene_updater(self.scene))
-            if os.environ.get("RC_TWIN_MEASURE_GRASP", "1") == "1" and hasattr(self, "_measure_grasps"):
-                self._measure_grasps()  # TwinPlanner wraps the expert it holds: wrap this one too
-            self.gen = hold_at_barriers(self.expert.actions(), lambda: self.obs_seq, lambda: self.expert.grip)
+            retry_cls = make_retry_expert()
+            with _BUILD_LOCK:
+                orig = twin._expert_class
+                twin._expert_class = lambda: retry_cls
+                try:
+                    super().__init__(obs, est)
+                finally:
+                    twin._expert_class = orig
+            ex = self.expert
+            ex.observe = lambda: self.obs
+            ex.update_part = estimated_scene_updater(self.scene)
+            if hasattr(self, "_to_look") and getattr(twin, "LOOK", None) is not None:
+                ex.relook = self._relook
+            self.gen = hold_at_barriers(self.gen, lambda: self.obs_seq, lambda: self.expert.grip)
+
+        def _relook(self, name: str):
+            from .twin import LOOK
+
+            if (yield from self._to_look(name)):
+                yield (LOOK, name)  # TwinPlanner.produce runs _look_part on the next observation
+                return True
+            return False
 
         def produce(self, n: int, obs: dict | None = None) -> list[dict]:
             if obs is not None:

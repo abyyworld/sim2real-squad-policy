@@ -344,9 +344,15 @@ def estimate_scene(obs: dict[str, Any]):
     return None if _ESTIMATOR is None else with_text_goals(_ESTIMATOR.estimate(obs), obs)
 
 
+PLAN_ON_GOALS = False  # the engine twin sets this: it can plan a washer onto a standing bolt (seat "", on=<bolt>)
+
+
 def text_targets(parts: list, instruction: str | None) -> list[dict]:
     """Task 22: goals from the instruction text (perception/goals_text.py, 330/330 exact on all phrasings) ->
-    targets [{kit_id, seat, conf}] in the order the text names them. [] when the text names nothing usable."""
+    targets [{kit_id, seat, pose, on, part_index, on_index, conf, source}] in the order the text names them.
+    `part_index` / `on_index` point into `parts` (the exact part the text means); `on` is the base part's kit id
+    (a bolt through a washer; a washer on a bolt, which has seat "" and is only given when PLAN_ON_GOALS).
+    [] when the text names nothing usable."""
     import re
 
     from perception.goals_text import Part, goals_from_text
@@ -358,9 +364,13 @@ def text_targets(parts: list, instruction: str | None) -> list[dict]:
             found.append(Part(str(i), m.group(1), int(m.group(2)), tuple(np.asarray(p.pos, float)[:2])))
     out = []
     for g in goals_from_text(instruction or "", found):
-        if g.seat:  # washer-on-bolt (seat "", on=<bolt>) has no seat the twin can plan for yet
-            out.append({"kit_id": parts[int(g.part)].kit_id, "seat": g.seat, "conf": 1.0, "source": "text",
-                        "pose": g.pose})
+        if not g.seat and not (g.on and PLAN_ON_GOALS):  # washer-on-bolt: only the engine twin plans it
+            continue
+        t = {"kit_id": parts[int(g.part)].kit_id, "seat": g.seat, "conf": 1.0, "source": "text", "pose": g.pose,
+             "on": "", "part_index": int(g.part)}
+        if g.on:
+            t.update(on=parts[int(g.on)].kit_id, on_index=int(g.on))
+        out.append(t)
     return out
 
 
@@ -371,36 +381,94 @@ def with_text_goals(scene, obs: dict[str, Any]):
     if scene is None or os.environ.get("RC_TEXT_GOALS", "1") == "0":
         return scene
     try:
+        _relabel_missing_kind(scene.parts, obs.get("instruction") or "")
         text = text_targets(scene.parts, obs.get("instruction"))
     except Exception as exc:  # never lose the episode over the parser
         _log(f"text goals failed ({exc!r}); keeping the goal-image targets")
         return scene
     if text:
         text = _which_part_from_image(text, scene.targets, obs.get("instruction") or "")
+        text = _keep_image_seats(text, scene.targets)
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
              f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
         scene.targets = text
     return scene
 
 
+def _keep_image_seats(text: list[dict], image: list[dict]) -> list[dict]:
+    """The goal views are precise about holes and pockets (a part seated in the fixture, conf ~2) and noisy about
+    the tray (the spurious (part, tray) goals of run #113). L2wt (4abdb03): on a two-goal instruction the parser
+    sent the M24 bolt to the tray and dropped the M36 nut, while the views had the bolt in bore_m24. So: an image
+    goal into a hole or pocket wins over a text tray goal for the same part, and one the text misses is added
+    after the text goals. Tray goals still come from the text only."""
+    out = [dict(t) for t in text]
+    for i in image or []:
+        seat, kit = str(i.get("seat") or ""), i.get("kit_id")
+        if not seat or seat == "tray" or float(i.get("conf", 0)) < 1.0:
+            continue
+        if any(t["kit_id"] == kit and t["seat"] == seat for t in out):
+            continue
+        clash = next((t for t in out if t["kit_id"] == kit and t["seat"] == "tray"), None)
+        if clash is not None:
+            _log(f"text goal {kit} -> tray overruled by the goal views: {kit} -> {seat}")
+            clash["seat"] = seat
+        elif not any(t["seat"] == seat for t in out) and not any(t["kit_id"] == kit for t in out):
+            _log(f"goal views add {kit} -> {seat}, which the text missed")
+            out.append({"kit_id": kit, "seat": seat, "conf": float(i.get("conf", 1.0)), "source": "image"})
+    return out
+
+
+def _relabel_missing_kind(parts: list, instruction: str) -> None:
+    """The instruction names a nut but the detector reports none, only a washer the text never mentions (or the
+    other way round): the two are rings of nearly the same size from above (nut M36, 55 mm across flats, was read
+    as washer M33, 60 mm; nut M24, 36 mm, as washer M20, 37 mm). The text is exact about the kind, so the largest
+    such part is relabelled to the named kind's class of the nearest width. Without it no text goal exists for the
+    part and the episode is lost. Only nut <-> washer; other kinds keep the detector's class."""
+    import re
+
+    text = instruction.lower()
+    named = {k for k in ("bolt", "nut", "washer") if re.search(rf"\b{k}s?\b", text)}
+    kind = lambda p: str(p.kit_id).split("_")[0]  # noqa: E731
+    width = {"nut_m12": 18, "nut_m16": 24, "nut_m20": 30, "nut_m24": 36, "nut_m30": 46, "nut_m36": 55,  # across flats
+             "washer_m12": 24, "washer_m16": 30, "washer_m20": 37, "washer_m33": 60}  # outer diameter, mm
+    for want, other in (("nut", "washer"), ("washer", "nut")):
+        if want not in named or other in named or any(kind(p) == want for p in parts):
+            continue
+        cands = [p for p in parts if kind(p) == other and p.kit_id in width]
+        if not cands:
+            continue
+        p = max(cands, key=lambda q: width[q.kit_id])
+        new = min((k for k in width if k.startswith(want + "_")), key=lambda k: abs(width[k] - width[p.kit_id]))
+        _log(f"text names a {want}, the detector saw none: {p.kit_id} relabelled {new}")
+        p.kit_id = new
+
+
+# Words that say WHICH part of a kind the instruction means: with one of them the text is exact and the goal
+# views never override it (a misread goal view would otherwise swap a correctly named part).
+_QUALIFIED = __import__("re").compile(
+    r"\b(small|short|larg|big|long|middle|medium|both|two|all|each|every|nearer|closer|farther|further|other)", __import__("re").I)
+
+
 def _which_part_from_image(text: list[dict], image: list[dict], instruction: str) -> list[dict]:
     """"Set the bolt down in the tray" does not say WHICH bolt, and clutter bolts lie on the table: the text
     parser then took a clutter M16 for the task's M30 (bolt_to_tray seed 500: 0 points). When the instruction
     does not name the text target's size and the goal views show another part of the same kind going to the
-    same seat, the goal views decide which part; the text still decides the goal set and its order."""
+    same seat, the goal views decide which part; the text still decides the goal set and its order. No swap
+    when the instruction qualifies the part (smaller / larger / both / nearer ...): the text is exact then."""
     import re
 
     out, used = [], set()
     for t in text:
         m = re.match(r"(bolt|nut|washer)_m(\d+)", str(t["kit_id"]))
         t = dict(t)
-        if m and not re.search(rf"\bm\s*{m.group(2)}\b", instruction, re.I):
+        if m and not re.search(rf"\bm\s*{m.group(2)}\b", instruction, re.I) and not _QUALIFIED.search(instruction):
             alt = next((i for i in image or [] if i.get("seat") == t["seat"] and i.get("kit_id") != t["kit_id"]
                         and str(i.get("kit_id", "")).startswith(m.group(1) + "_") and i["kit_id"] not in used), None)
             same = any(i.get("seat") == t["seat"] and i.get("kit_id") == t["kit_id"] for i in image or [])
             if alt is not None and not same:
                 _log(f"text goal {t['kit_id']} -> {t['seat']}: size not named, goal views show {alt['kit_id']}")
                 t["kit_id"] = alt["kit_id"]
+                t.pop("part_index", None)  # it pointed at the part the text first took
         used.add(t["kit_id"])
         out.append(t)
     return out

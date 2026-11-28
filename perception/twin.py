@@ -370,6 +370,13 @@ def _expert_class():
     here = Path(__file__).resolve().parent.parent / "data"
     if (here / "scene.py").is_file() and str(here) not in sys.path:
         sys.path.append(str(here))
+    if os.environ.get("RC_MOTION", "0") not in ("0", "", "off", "no"):  # task 21: the same expert with planned motion
+        try:
+            from data.motion import FastExpert
+
+            return FastExpert
+        except ImportError as exc:
+            _log(f"data/motion.py is not importable ({exc}); using the plain expert")
     try:
         from data.expert import Expert
     except ImportError as exc:
@@ -461,8 +468,8 @@ class TwinPlanner:
             gen = ex.actions()
             while True:
                 a = next(gen)
-                if feed.finished:
-                    break
+                if feed.finished and not np.any(np.asarray(a["values"], float)):
+                    break  # the expert is parked (a FastExpert first sends its queued retreat)
                 yield a
         while True:  # park: hold still so the parts settle and the success hold completes
             yield {"values": [0.0] * 6, "gripper": ex.grip}
@@ -527,11 +534,16 @@ class TwinPlanner:
                     break
             if target is None:
                 return False
+            flush = getattr(ex, "_flush", None)  # FastExpert queues its moves: send them before reading the target
+            if flush is not None:
+                yield from flush()
             palm, prot = ex.fk(env.target)
             if palm[2] < E.SAFE_Z - 0.01:
                 yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
             yield from ex.move(target, rot)
             yield from ex.settle()
+            if flush is not None:
+                yield from flush()  # ... and the look move itself, before the picture is taken
             return True
         except Exception as exc:
             _log(f"look at {name} skipped ({exc!r})")

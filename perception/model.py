@@ -49,12 +49,28 @@ class KeypointNet(nn.Module):
         return out[..., : h // 4, : w // 4]
 
 
-def heatmap_loss(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Weighted MSE on sigmoid heatmaps, with extra weight near the peaks (they are a tiny fraction of pixels)."""
+def heatmap_loss(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, pix: torch.Tensor | None = None,
+                 fam: torch.Tensor | None = None, region: torch.Tensor | None = None, part_ch: torch.Tensor | None = None,
+                 fam_weight: float = 0.3) -> torch.Tensor:
+    """Weighted MSE on sigmoid heatmaps, with extra weight near the peaks (they are a tiny fraction of pixels).
+
+    Weak real labels (perception/real_labels.py), all optional: `pix` (B, 1, H, W) limits the loss of the part
+    channels (`part_ch`, bool (C,)) to pixels where it is 1; `fam` (B, C) + `region` (B, 1, H, W): some channel of
+    `fam` must fire somewhere inside `region` (max over classes and pixels -> 1)."""
     pred = torch.sigmoid(logits)
     per_pix = (pred - target) ** 2 * (1.0 + 20.0 * target)
+    if pix is not None and part_ch is not None:
+        per_pix = torch.where(part_ch.view(1, -1, 1, 1), per_pix * pix, per_pix)
     per_ch = per_pix.mean(dim=(-2, -1))  # (B, C)
-    return (per_ch * weight).sum() / weight.sum().clamp(min=1.0)
+    num, den = (per_ch * weight).sum(), weight.sum()
+    if fam is not None and region is not None:
+        has = (fam.sum(1) > 0) & (region.flatten(1).sum(1) > 0)
+        if has.any():
+            masked = pred * fam.view(fam.shape[0], -1, 1, 1) * region
+            best = masked.flatten(1).amax(1)  # (B,)
+            num = num + fam_weight * (((1.0 - best) ** 2) * has).sum()
+            den = den + has.sum()
+    return num / den.clamp(min=1.0)
 
 
 @torch.no_grad()

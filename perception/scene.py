@@ -309,7 +309,7 @@ def _seg_dist(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
 
 
 def targets_from_goal(gdets: dict[str, list[tuple]], gcams: dict[str, Camera], fixture: dict,
-                      max_px: float = 10.0, min_score: float = 0.5) -> list[dict]:
+                      max_px: float = 10.0, min_score: float = 0.5, wrist_alone_score: float = 0.8) -> list[dict]:
     """Which part class ends up in which seat, from the goal views (same fixture and side cameras as the
     start; the goal wrist camera is at the fixed GOAL_Q pose). Holes and pockets: part keypoints lying on
     the seat's vertical axis (3 cm below to 8 cm above the seat) in the image. Tray: part centres whose
@@ -339,8 +339,12 @@ def targets_from_goal(gdets: dict[str, list[tuple]], gcams: dict[str, Camera], f
                 votes[(group, seat)] = votes.get((group, seat), 0.0) + s
                 views_for.setdefault((group, seat), set()).add(view)
     out = []
-    for seat in {s for _, s in votes}:  # one class per hole or pocket: the strongest, seen in 2+ views
-        cands = [(c, v) for (c, s), v in votes.items() if s == seat and len(views_for[(c, s)]) >= 2]
+    # One class per hole or pocket: the strongest, seen in 2+ views, or in the wrist view alone with a confident
+    # vote (the goal wrist camera is exact by FK; a side camera may have failed to calibrate). Seats in sorted
+    # order: a set's order changes per process (hash randomisation), which made the goal order a coin flip.
+    for seat in sorted({s for _, s in votes}):
+        cands = [(c, v) for (c, s), v in votes.items() if s == seat and (
+            len(views_for[(c, s)]) >= 2 or ("wrist" in views_for[(c, s)] and v >= wrist_alone_score))]
         if cands:
             cls, score = max(cands, key=lambda cv: cv[1])
             if score >= min_score:

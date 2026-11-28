@@ -137,7 +137,8 @@ def estimate_classical(obs: dict) -> SceneEstimate:
         from .w3joe_detector import get
 
         boxes = get()  # None (classical classes only) if its weights or ultralytics are missing
-    dets, gdets, info = detect(imgs, goal, obs["proprio"]["joint_pos"], NOMINAL_SIDE, box_detector=boxes)
+    dets, gdets, info = detect(imgs, goal, obs["proprio"]["joint_pos"], NOMINAL_SIDE, box_detector=boxes,
+                               instruction=str(obs.get("instruction") or ""))
     return refine_scene(scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"]), info)
 
 

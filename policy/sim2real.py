@@ -49,7 +49,14 @@ for p in (ROOT, ROOT.parent):
 from . import safety, sources  # noqa: E402
 
 CHUNK = int(os.environ.get("RC_CHUNK", "16"))
-WAIT_S = float(os.environ.get("RC_WAIT_MS", "40")) / 1000.0  # + decode/transport stays under the real arm's 100 ms
+# How long one /act waits for the planner before it replies with a hold. Env RC_WAIT_MS, else "wait_ms" in
+# /weights/policy.json (set in load()), else 40 ms. A hold is a control step with no motion: the judge counts it,
+# so a planner that needs longer than this for a chunk loses steps, and holds between a grasp and its lift let a
+# closed-loop twin drift from the arm. The only hard limit is the 90 s cumulative /act budget per repetition, so
+# a session may block WAIT_CAP_S in total; after that it waits WAIT_FLOOR_S per call for the rest of the episode.
+WAIT_S = float(os.environ.get("RC_WAIT_MS", "40")) / 1000.0
+WAIT_FLOOR_S = 0.040
+WAIT_CAP_S = 30.0
 AHEAD = 64  # actions the producer keeps queued
 MAX_DELTA = 0.049
 TRACK_GUARD = 0.15  # rad of lag between our commanded target and the measured joints
@@ -88,6 +95,8 @@ class Session:
         self.carry = np.zeros(6)  # motion the speed guard deferred, sent before the next queued action
         self.calls = self.holds = self.sent = 0
         self.max_act_ms = 0.0
+        self.waited = 0.0  # s this episode's replies have blocked waiting for the planner (capped at WAIT_CAP_S)
+        self.wait_capped = False
         # newest observation for closed-loop planners, with the target we have really commanded ("_target")
         self.latest: tuple[int, dict] = (int(obs.get("step", 0)), {**obs, "_target": self.q_cmd.tolist()})
         self.created = time.monotonic()
@@ -157,7 +166,17 @@ class Session:
             self.guard_holds = 0
             with self.cond:
                 if not self.queue and not self.finished and not self.carry.any():
-                    self.cond.wait_for(lambda: self.queue or self.finished, timeout=WAIT_S)
+                    timeout = WAIT_S
+                    if WAIT_S > WAIT_FLOOR_S:  # a long wait is on: never past the episode's blocking cap
+                        timeout = max(WAIT_FLOOR_S, min(WAIT_S, WAIT_CAP_S - self.waited))
+                        if self.waited >= WAIT_CAP_S and not self.wait_capped:
+                            self.wait_capped = True
+                            _log(f"{self.episode_id}: step {step}: blocked {self.waited:.1f} s for the planner in "
+                                 f"this episode (cap {WAIT_CAP_S:.0f} s); waiting {1e3 * WAIT_FLOOR_S:.0f} ms per "
+                                 "call from here on")
+                    t_wait = time.monotonic()
+                    self.cond.wait_for(lambda: self.queue or self.finished, timeout=timeout)
+                    self.waited += time.monotonic() - t_wait
                 out = []
                 while len(out) < CHUNK:
                     if np.abs(self.carry).max() > 1e-6:
@@ -204,6 +223,12 @@ class Sim2RealPolicy(Policy):
             self.config = json.loads(cfg.read_text())
         self.mode = (os.environ.get("RC_MODE") or self.config.get("mode") or sources.detect_mode(weights_dir())
                      or "estimate")
+        global WAIT_S
+        if not os.environ.get("RC_WAIT_MS") and self.config.get("wait_ms") is not None:
+            try:
+                WAIT_S = min(max(float(self.config["wait_ms"]), 0.0) / 1000.0, WAIT_CAP_S)
+            except (TypeError, ValueError):
+                _log(f"policy.json wait_ms {self.config['wait_ms']!r} is not a number; keeping {1e3 * WAIT_S:.0f} ms")
         _log(f"mode {self.mode}, chunk {CHUNK}, wait {1e3 * WAIT_S:.0f} ms, weights {weights_dir()}")
         sources.prepare(self.mode, self.config, weights_dir())
 
