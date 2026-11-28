@@ -75,6 +75,8 @@ class MotionParams:
     gentle_speed: float = 0.15  # m/s the expert's slow lines (first cm of a lift, final cm of a placement)
     medium_speed: float = 0.35  # m/s the expert's medium lines (approach to 3 cm, pre-place lines)
     transit_z: float = 0.28  # m palm height for transfers (sets ExpertParams.transit_z, 0.34 there); raised per plan if the forecast hits
+    lift_split: bool = False  # re-measure the held part after the gentle start of the lift and blend the rest of it into the transfer
+    place_rank: int = 0  # > 0: offer the expert only the N placements with the least single-joint travel first
     place_transit_z: float = 0.34  # m palm height over a seat for 6-D placements (the expert's own)
     lead_gain: float = 1.0  # 1 = exact inverse of the servo low-pass, 0 = off
     guard_speed: float = 0.48  # m/s commanded flange speed (submission/policy/safety.py scales above 0.5)
@@ -247,11 +249,24 @@ class FastExpert(Expert):
         placement is computed from the pose at grasp time, before the part shifted in the pads during the lift."""
         if self._queue and not self._holding:
             return
-        yield from self._flush()
+        if self._holding and self.mp.lift_split and self._is_lift(self._queue):
+            # A queued lift (gentle first cm, then up to the transfer height): only the gentle part has to be done
+            # before the part is re-measured (it has left the table and sits in the pads); the rest of the lift then
+            # blends into the transfer instead of stopping at the top.
+            yield from self._flush(count=1)
+        else:
+            yield from self._flush()
         if self._holding:
             yield from self._settle_to(self.mp.hold_settle_tol, min(max_steps, self.mp.hold_settle_max))
         else:
             yield from self._settle_to(self.mp.settle_tol, min(max_steps, self.mp.settle_max))
+
+    def _is_lift(self, queue: list[dict]) -> bool:
+        if len(queue) != 2 or any(seg["kind"] != "cart" or seg["contact"] for seg in queue):
+            return False
+        a, b = queue[0]["pos"], queue[1]["pos"]
+        return bool(queue[0]["v"] <= self.mp.gentle_speed + 1e-9 and np.linalg.norm(a[:2] - b[:2]) < 1e-3
+                    and b[2] > a[2] + 0.01)
 
     def _settle_to(self, tol: float, n: int) -> Iterator[dict]:
         for _ in range(n):
@@ -288,9 +303,46 @@ class FastExpert(Expert):
         low = self.p.transit_z
         self.p.transit_z = max(low, self.mp.place_transit_z)
         try:
-            yield from super().place_poses(*args, **kwargs)
+            if self.mp.place_rank > 0:
+                yield from self._place_ranked(*args, **kwargs)
+            else:
+                yield from super().place_poses(*args, **kwargs)
         finally:
             self.p.transit_z = low
+
+    def _place_ranked(self, name, positions, targets_r, release_dz=0.004, open_width=0.05) -> Iterator[dict]:
+        """The expert takes the feasible placement nearest in summed joint distance. A move's step count is its
+        LARGEST single-joint travel (0.05 rad per step), so offer the expert the `place_rank` candidates with the
+        smallest one first; if none of them is feasible, all of them (its own choice, as before)."""
+        yield from self.settle()  # run the queued lift: rank from where the hand and the held part really are
+        q_now = np.asarray(self.env.target, float)  # where the queued motion ends (the top of a split lift)
+        r_rel, p_rel = self._held_rel(name)
+        dz = release_dz[0] if isinstance(release_dz, (list, tuple)) else release_dz
+        cost = []
+        for i, (pos, rt) in enumerate(zip(positions, targets_r)):
+            rp = rt @ r_rel.T
+            best = None
+            if rp[2, 2] <= 0.2:  # (palm up: the expert skips these)
+                pp = np.asarray(pos, float) + np.array([0.0, 0.0, dz]) - rp @ p_rel
+                for seed in self._seeds():
+                    q = self.ik(pp, rp, seed)
+                    if q is not None:
+                        t = float(np.max(np.abs(q - q_now)))
+                        best = t if best is None else min(best, t)
+            cost.append((best if best is not None else 1e9, i))
+        order = [i for c, i in sorted(cost) if c < 1e9]
+        groups = [order[:self.mp.place_rank]] if 0 < len(order[:self.mp.place_rank]) < len(positions) else []
+        for group in groups:
+            try:
+                self.mark(f"place ranked: candidates {group} of {len(positions)}, joint travel "
+                          f"{[round(c, 2) for c, i in sorted(cost)[:len(group)]]} rad")
+                yield from super().place_poses(name, [positions[i] for i in group], [targets_r[i] for i in group],
+                                               release_dz, open_width)
+                return
+            except RuntimeError as exc:
+                if "no collision-free placement" not in str(exc):
+                    raise  # failed after it started moving: not a choice problem
+        yield from super().place_poses(name, positions, targets_r, release_dz, open_width)
 
     def pick(self, name: str) -> Iterator[dict]:
         part = self.scene.part_spec(name)
@@ -795,10 +847,13 @@ class FastExpert(Expert):
                 cflag[int(ks[0]):len(path)] = True
         return Plan(targets, best["grips"], cflag, best["info"] | {"qcs": best["qcs"]})
 
-    def _flush(self, close_at: int | None = None, close_value: float = 0.0) -> Iterator[dict]:
+    def _flush(self, close_at: int | None = None, close_value: float = 0.0, count: int | None = None) -> Iterator[dict]:
         if not self._queue:
             return
-        segs, self._queue = self._queue, []
+        if count:
+            segs, self._queue = self._queue[:count], self._queue[count:]
+        else:
+            segs, self._queue = self._queue, []
         self._contact_stopped = False
         t0 = time.perf_counter()
         plan = self.plan(segs, close_at, close_value)
@@ -807,6 +862,7 @@ class FastExpert(Expert):
         if info["hit"] or info["flange_max"] > self.mp.stop_margin or info["guard_speed"] > self.mp.guard_speed + 0.02:
             # No option has a clean forecast: do these segments the expert's own (slow, reactive) way.
             info["fallback"] = True
+            segs, self._queue = [*segs, *self._queue], []  # (a split lift: its second half goes the same way)
             self.plans.append(info)
             self.mark(f"plan forecast bad -> expert primitives {info}")
             for seg in segs:

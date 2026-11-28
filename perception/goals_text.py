@@ -311,6 +311,8 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
 
     def subject(picked: list[Part], pos: int) -> None:
         nonlocal pending, last
+        if not picked:
+            raise _Unsure  # a missing subject's destination must never be assigned to the previous part
         for p in picked:
             refs[p.kind] = p
             where[p.pid] = pos
@@ -325,7 +327,7 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
                 state["open"], state["action"], last = None, (fn, named), list(picked)
                 return
         pending += [p for p in picked if p not in pending]
-        last = picked or last
+        last = picked
 
     def seat_fn(p: Part, kind: str) -> Goal | None:
         if kind == "pocket":

@@ -206,19 +206,75 @@ class EstimatedScene:
         self.fixture_pose = (float(pos[0]), float(pos[1]), yaw)
         self.seats = seats_for(*self.fixture_pose)
         self._parts: dict[str, tuple[TwinPart, np.ndarray, np.ndarray]] = {}
+        self._conf: dict[str, float] = {}
+        self._index_names: dict[int, str] = {}  # index into est.parts -> our part name (targets' part_index)
         counts: dict[str, int] = {}
-        for p in est.parts:
+        for i, p in enumerate(est.parts):
             kit = p.kit_id
+            if kit not in facts()["kit"]:
+                continue
             counts[kit] = counts.get(kit, 0) + 1
             name = kit if counts[kit] == 1 else f"{kit}#{counts[kit]}"
+            self._index_names[i] = name
             self._parts[name] = (kit_part(kit), np.asarray(p.pos, float), part_rotation(kit, p.axis, p.keypoints))
-        goals, used = [], set()
-        for t in est.targets:
-            cands = [n for n in self._parts if n.split("#")[0] == t["kit_id"] and n not in used]
-            if cands and t.get("seat") in self.seats:
-                used.add(cands[0])
-                goals.append(Goal(part=cands[0], seat=t["seat"], pose=str(t.get("pose") or "")))
+            self._conf[name] = float(getattr(p, "conf", 1.0) or 0.0)
+
+        self.set_targets(est.targets)
+
+    def set_targets(self, targets, index_names: dict | None = None) -> None:
+        """(Re)build the goals from SceneEstimate.targets entries {kit_id, seat, on, pose, part_index?,
+        on_index?}. part_index / on_index (sources.text_targets: the exact part the text means) index the part
+        list the targets were read from: est.parts by default, or `index_names` after a re-read."""
+        idx = self._index_names if index_names is None else index_names
+
+        def best(kit: str, taken: set, skip: str = "") -> str | None:
+            """The most confident part of a kit class not yet given to a goal (a spurious duplicate loses)."""
+            cands = [n for n in self._parts if n.split("#")[0] == kit and n not in taken and n != skip]
+            return max(cands, key=lambda n: self._conf[n]) if cands else None
+
+        def exact(i, kit: str) -> str | None:
+            name = idx.get(int(i)) if i is not None else None
+            return name if name in self._parts and name.split("#")[0] == kit else None
+
+        picked, used, by_kit = [], set(), {}
+        for t in targets or []:
+            seat, kit = str(t.get("seat") or ""), str(t.get("kit_id"))
+            name = exact(t.get("part_index"), kit)
+            if name is None or name in used:
+                name = best(kit, used)
+            if name is None or (seat and seat not in self.seats):
+                continue
+            used.add(name)
+            by_kit.setdefault(kit, name)
+            picked.append((name, seat, t))
+        goals = []
+        for name, seat, t in picked:
+            # `on` is the KIT ID of the base part: the bolt a washer goes over (seat ""), or the washer a bolt
+            # goes through: the exact part when the text gave its index, else that kit's goal part, else its
+            # most confident part.
+            on_kit, on = str(t.get("on") or ""), ""
+            if on_kit:
+                on = exact(t.get("on_index"), on_kit)
+                if on is None or on == name:
+                    on = by_kit.get(on_kit) if by_kit.get(on_kit) != name else None
+                on = on or best(on_kit, set(), skip=name) or ""
+            if not seat and not on:
+                continue  # nothing to plan: no seat and no base part in sight
+            goals.append(Goal(part=name, seat=seat, on=on, pose=str(t.get("pose") or "")))
         self.goals = tuple(goals)
+        self.targets_wanted = len(list(targets or []))
+
+    def reclassify(self, name: str, kit: str, pos, rot) -> str:
+        """A close look says part `name` is of class `kit` at (pos, rot): rename it; returns the new name."""
+        del self._parts[name]
+        self._conf.pop(name, None)
+        new, k = kit, 1
+        while new in self._parts:
+            k += 1
+            new = f"{kit}#{k}"
+        self._parts[new] = (kit_part(kit), np.asarray(pos, float), np.asarray(rot, float))
+        self._conf[new] = 0.95
+        return new
 
     def part_names(self) -> list[str]:
         return list(self._parts)
@@ -300,16 +356,26 @@ class ArmEnv:
         mujoco.mj_kinematics(self.model, self.data)
 
     def _set_fingers(self) -> None:
-        """Finger linkage at the exported opening nearest the current one (collision checks see it)."""
+        """Finger linkage at the current opening, interpolated between the exported openings (collision
+        checks see it: a thin washer held wide open leaves the pads millimetres from the block top)."""
         if not self._fingers:
             return
-        e = min(self._fingers, key=lambda e: abs(e["opening"] - self.grip))
-        if e is self._finger_at:
+        g = float(np.clip(self.grip, self._fingers[0]["opening"], self._fingers[-1]["opening"]))
+        if self._finger_at is not None and abs(g - self._finger_at) < 1e-4:
             return
-        for name, (pos, quat) in e["bodies"].items():
-            self.model.body_pos[self._finger_ids[name]] = pos
-            self.model.body_quat[self._finger_ids[name]] = quat
-        self._finger_at = e
+        hi = next((i for i, e in enumerate(self._fingers) if e["opening"] >= g), len(self._fingers) - 1)
+        lo = max(hi - 1, 0)
+        e0, e1 = self._fingers[lo], self._fingers[hi]
+        w = 0.0 if hi == lo else (g - e0["opening"]) / max(e1["opening"] - e0["opening"], 1e-9)
+        for name, bid in self._finger_ids.items():
+            p0, q0 = (np.asarray(v, float) for v in e0["bodies"][name])
+            p1, q1 = (np.asarray(v, float) for v in e1["bodies"][name])
+            if q0 @ q1 < 0:
+                q1 = -q1
+            q = (1 - w) * q0 + w * q1
+            self.model.body_pos[bid] = (1 - w) * p0 + w * p1
+            self.model.body_quat[bid] = q / np.linalg.norm(q)
+        self._finger_at = g
 
     def _place_fixture(self, x: float, y: float, yaw: float) -> None:
         """Move the static fixture body: the export put it at fixture_pose_of_export."""
@@ -405,7 +471,7 @@ class _Feed:
         return self.goals[self.index]
 
 
-LOOK = "LOOK"
+LOOK, SURVEY = "LOOK", "SURVEY"
 
 
 class TwinPlanner:
@@ -420,7 +486,11 @@ class TwinPlanner:
     def __init__(self, obs: dict, est) -> None:
         p = obs["proprio"]
         self.scene = EstimatedScene(est)
-        if not self.scene.goals:
+        self.instruction = str(obs.get("instruction") or "")
+        self.image_targets = list(getattr(est, "image_targets", None) or est.targets or [])
+        self._reread = getattr(est, "reread_goals", None)  # sources.with_text_goals: the policy's goal reading
+        self.ambiguous = any(t.get("ambiguous") for t in est.targets or [])
+        if not self.scene.goals and not self._uncertain():
             raise RuntimeError(f"no goals from the estimate (targets {est.targets})")
         self.env = ArmEnv(np.asarray(p["joint_pos"], float), float(p.get("gripper", 1.0)), self.scene.fixture_pose)
         self.expert = _expert_class()(self.env, scene=self.scene, trust_planned_grasp=True)
@@ -430,8 +500,10 @@ class TwinPlanner:
         # "into the tray" one, and after every lay-down; all = before every goal; 0 = never.
         self.look = os.environ.get("RC_TWIN_LOOK", "auto").lower()
         self._goals = list(self.scene.goals)
-        self._pending_look: str | None = None
+        self._pending_look: tuple | None = None
         self.looks: list[str] = []
+        self.done_goals: list[str] = []
+        self.failed_goals: list[str] = []
         if self.look not in ("0", "off", "no"):
             self._look_after_lay_down()
         self.gen = self._run()
@@ -459,20 +531,80 @@ class TwinPlanner:
 
     # ------------------------------------------------------------------ goals, one at a time, with looks
     def _run(self):
+        """Goals one at a time. A goal that fails (no reachable placement, a planning error, a look that
+        throws) is logged, the hand is cleared, and the remaining goals go on; the failed one gets one more
+        try after the others (audit bug C: one exception used to hold the arm for the rest of the episode)."""
         ex = self.expert
-        for goal in self._goals:
+        if self._needs_survey():
+            # Uncertain detections first (a washer reported as a second bolt, an M16 bolt as an M24): a close
+            # look gives each one's true size, then the goals are read again with the corrected parts.
+            for name in self._uncertain():
+                try:
+                    pos = self.scene._parts[name][1]
+                    if (yield from self._to_look_at(pos[:2], None)):
+                        yield (SURVEY, name)
+                except Exception as exc:
+                    _log(f"survey of {name} skipped ({exc!r})")
+            self._replan_goals()
+        todo, tries = list(self.scene.goals), {}
+        self._goals = list(todo)
+        while todo:
+            goal = todo.pop(0)
             feed = _Feed([goal])
             self.scene.goals = feed
-            if self._wants_look(goal) and (yield from self._to_look(goal.part)):
-                yield (LOOK, goal.part)
-            gen = ex.actions()
-            while True:
-                a = next(gen)
-                if feed.finished and not np.any(np.asarray(a["values"], float)):
-                    break  # the expert is parked (a FastExpert first sends its queued retreat)
-                yield a
+            what = f"{goal.part} -> {goal.seat or 'on ' + goal.on}"
+            try:
+                if goal.on and not goal.seat and self.look not in ("0", "off", "no"):
+                    if (yield from self._to_look(goal.on)):  # the bolt the washer goes over: its tip must be exact
+                        yield (LOOK, goal.on)
+                if self._wants_look(goal) and (yield from self._to_look(goal.part)):
+                    yield (LOOK, goal.part)
+                gen = ex.actions()
+                while True:
+                    a = next(gen)
+                    if feed.finished and not np.any(np.asarray(a["values"], float)):
+                        break  # the expert is parked (a FastExpert first sends its queued retreat)
+                    yield a
+                self.done_goals.append(what)
+            except Exception as exc:
+                tries[goal] = tries.get(goal, 0) + 1
+                again = tries[goal] < 2
+                _log(f"goal {what} failed ({exc!r}); {'retrying after the other goals' if again else 'giving it up'}")
+                self.failed_goals.append(what)
+                yield from self._recover()
+                if again:
+                    todo.append(goal)
         while True:  # park: hold still so the parts settle and the success hold completes
             yield {"values": [0.0] * 6, "gripper": ex.grip}
+
+    def _recover(self):
+        """After a failed goal: put a held part down on a free spot of the table (or just let go), open, rise."""
+        ex = self.expert
+        E = sys.modules[type(ex).__module__]
+        try:
+            held = ex.held
+            if held is not None and self.env.grip < 0.9:
+                name, _, p_rel = held
+                part = self.scene.part_spec(name)
+                palm, prot = ex.fk(self.env.target)
+                spot = ex.free_spot((palm + prot @ p_rel)[:2])
+                z = ex.reachable_z(spot, prot)
+                if z is not None:
+                    yield from ex.move(np.array([spot[0], spot[1], z]), prot)
+                    low = part.footprint + 0.02 - float((prot @ p_rel)[2])  # the part clear of the table by 2 cm
+                    yield from ex.line(np.array([spot[0], spot[1], max(low, 0.08)]), prot, 0.01)
+            yield from ex.gripper(E.OPEN)
+            palm, prot = ex.fk(self.env.target)
+            if palm[2] < E.SAFE_Z - 0.01:
+                yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+        except Exception as exc:
+            _log(f"recover: {exc!r}; opening where the hand is")
+            try:
+                ex.grip = E.OPEN
+                for _ in range(10):
+                    yield {"values": [0.0] * 6, "gripper": E.OPEN}
+            except Exception:
+                pass
 
     def _wants_look(self, goal) -> bool:
         if self.look in ("0", "off", "no"):
@@ -495,6 +627,138 @@ class TwinPlanner:
                 yield (LOOK, name)
 
         ex.lay_down = lay_down
+
+    # ------------------------------------------------------------------ uncertain parts
+    MIN_CONF = 0.8
+
+    def _uncertain(self) -> list[str]:
+        return [n for n, c in self.scene._conf.items() if c < self.MIN_CONF]
+
+    def _needs_survey(self) -> bool:
+        """RC_TWIN_SURVEY=0 turns it off. Survey when the goals cannot be trusted as read: none found, the text
+        was ambiguous, fewer goals than targets, or a goal rests on a low-confidence part."""
+        if os.environ.get("RC_TWIN_SURVEY", "1") == "0" or self.look in ("0", "off", "no") or not self._uncertain():
+            return False
+        goals = self.scene.goals
+        low = set(self._uncertain())
+        return (not goals or self.ambiguous or len(goals) < getattr(self.scene, "targets_wanted", len(goals))
+                or any(g.part in low or (g.on and g.on in low) for g in goals))
+
+    def _survey_part(self, obs: dict, name: str) -> None:
+        """Classify the part under the camera from its measured size: every kit class is tried against the
+        close-up blob (perception/wrist_look.py) and the best fit in length and width wins."""
+        try:
+            from .estimator import decode_image
+            from .wrist_look import measure_part
+
+            if name not in self.scene._parts:
+                return
+            part, pos, R = self.scene._parts[name]
+            rgb, q = decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"]
+            fits = []
+            for kit, d in facts()["kit"].items():
+                dims = dict(shape=d["shape"], across_flats=d["across_flats"], thickness=d["thickness"], length=d["length"],
+                            head_height=d["head_height"], outer_diameter=d["outer_diameter"])
+                m = measure_part(rgb, q, kit, dims, pos[:2], "", axis_hint=R[:, 0], why=[])
+                if m is None:
+                    continue
+                L, W = (v / 1000.0 for v in m["blob_mm"])
+                af, th, od = d["across_flats"], d["thickness"], d["outer_diameter"]
+                rel = lambda got, want: abs(got - want) / max(want, 1e-6)  # noqa: E731
+                if d["shape"] == "bolt":
+                    err = rel(L, d["length"] + d["head_height"]) if m["state"] == "lying" else rel(L, 1.1 * af) + 0.05
+                elif d["shape"] == "nut":
+                    err = (rel(L, 1.155 * af) + rel(W, th)) / 2 if m["state"] == "on_edge" else \
+                        (rel(L, 1.155 * af) + rel(W, af)) / 2 + (0.0 if "hex" in m else 0.08)
+                else:
+                    err = (rel(L, od) + rel(W, od)) / 2
+                fits.append((err, kit, m))
+            if any(k.startswith("nut") and "hex" in m for _, k, m in fits):  # a hexagon outline: not a washer
+                fits = [(e + (0.08 if k.startswith("washer") else 0.0), k, m) for e, k, m in fits]
+            if not fits:
+                _log(f"survey {name}: no kit class fits the blob there; kept as {part.part_id}")
+                return
+            err, kit, m = min(fits, key=lambda f: f[0])
+            if err > 0.2:
+                _log(f"survey {name}: best fit {kit} is {100 * err:.0f}% off; kept as {part.part_id}")
+                return
+            if kit.startswith("bolt") or m["state"] == "on_edge":
+                rot = part_rotation(kit, m["axis"])
+            else:
+                yaw = m.get("flat_yaw", 0.0)
+                c, s_ = math.cos(yaw), math.sin(yaw)
+                rot = np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+            new = self.scene.reclassify(name, kit, m["pos"], rot)
+            _log(f"survey {name}: {kit} ({m['state']}, blob {m['blob_mm']} mm, fit {100 * err:.0f}% off) -> {new}")
+            self.looks.append(f"survey {name} -> {new}")
+        except Exception as exc:
+            _log(f"survey of {name} failed ({exc!r}); kept the estimate")
+
+    def _replan_goals(self) -> None:
+        """Read the goals again with the surveyed parts, through the policy's own reading (sources.read_goals:
+        instruction text + goal views), which may also relabel a nut / washer."""
+        scene = self.scene
+        names = list(scene._parts)
+        targets, index_names = self.image_targets, {}
+        try:
+            if self._reread is not None:
+                from types import SimpleNamespace
+
+                parts = [SimpleNamespace(kit_id=scene._parts[n][0].part_id, pos=scene._parts[n][1].tolist(),
+                                         conf=scene._conf.get(n, 1.0)) for n in names]
+                targets = self._reread(parts)
+                for i, (n, p) in enumerate(zip(names, parts)):
+                    if p.kit_id != scene._parts[n][0].part_id and p.kit_id in facts()["kit"]:
+                        conf = scene._conf.get(n, 1.0)
+                        new = scene.reclassify(n, p.kit_id, scene._parts[n][1], scene._parts[n][2])
+                        scene._conf[new] = conf
+                        n = new
+                    index_names[i] = n
+        except Exception as exc:
+            _log(f"goals after the survey: re-read failed ({exc!r}); goal-view targets")
+            targets, index_names = self.image_targets, {}
+        scene.set_targets(targets, index_names)
+        _log(f"goals after the survey: {[(g.part, g.seat or 'on ' + g.on, g.pose) for g in scene.goals]}")
+
+    def _to_look_at(self, xy, yaw: float | None):
+        """Bring the wrist camera straight over table point `xy` at the transfer height (hand heading `yaw`,
+        default as it is). False, with no actions, if the arm cannot get there."""
+        ex, env = self.expert, self.env
+        from .fk import wrist_camera
+
+        E = sys.modules[type(ex).__module__]
+        xy = np.asarray(xy, float)[:2]
+        if yaw is None:
+            _, r = ex.fk(env.target)
+            yaw = math.atan2(r[1, 1], r[0, 1])
+        rot = E._top_down(ex._yaw_near(yaw))
+        z = ex.reachable_z(xy, rot)
+        if z is None:
+            return False
+        q1 = next((q for q in (ex.ik(np.array([xy[0], xy[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
+        if q1 is None:
+            return False
+        off = wrist_camera(q1).pos[:2] - xy  # camera relative to the palm, for this hand heading
+        target = None
+        for frac in (1.0, 0.6, 0.0):
+            at = xy - frac * off
+            zz = ex.reachable_z(at, rot)
+            if zz is not None:
+                target = np.array([at[0], at[1], zz])
+                break
+        if target is None:
+            return False
+        flush = getattr(ex, "_flush", None)  # FastExpert queues its moves: send them before reading the target
+        if flush is not None:
+            yield from flush()
+        palm, prot = ex.fk(env.target)
+        if palm[2] < E.SAFE_Z - 0.01:
+            yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+        yield from ex.move(target, rot)
+        yield from ex.settle()
+        if flush is not None:
+            yield from flush()  # ... and the look move itself, before the picture is taken
+        return True
 
     def _to_look(self, name: str):
         """Bring the wrist camera straight over the part at the transfer height, hand already turned for the
@@ -583,22 +847,25 @@ class TwinPlanner:
         except Exception as exc:
             _log(f"look at {name} failed ({exc!r}); kept the estimate")
 
+    def _marker(self, obs: dict, marker: tuple) -> None:
+        (self._survey_part if marker[0] == SURVEY else self._look_part)(obs, marker[1])
+
     def produce(self, n: int, obs: dict | None = None) -> list[dict]:
         if obs is not None:
             self.env.sync(obs["proprio"]["joint_pos"], float(obs["proprio"].get("gripper", self.env.grip)))
             if obs.get("_target") is not None:  # what the policy really commanded (after its safety guard)
                 self.env.target = np.asarray(obs["_target"], float).copy()
             if self._pending_look is not None:
-                self._look_part(obs, self._pending_look)
+                self._marker(obs, self._pending_look)
                 self._pending_look = None
         out = []
         while len(out) < n:
             a = next(self.gen)
             if isinstance(a, tuple):  # (LOOK, part): needs the image of an observation with no newer action
                 if obs is not None and not out:
-                    self._look_part(obs, a[1])
+                    self._marker(obs, a)
                     continue
-                self._pending_look = a[1]
+                self._pending_look = a
                 break
             a = {"values": [float(v) for v in a["values"]], "gripper": float(a["gripper"])}
             self._track_release(a["gripper"])

@@ -163,6 +163,9 @@ def _expert_class():
 
 def _match_shadow(obs: dict[str, Any]):
     """(shadow env reset to the episode's seed, seed, profile), found by matching the step-0 side images."""
+    hinted = _hinted_shadow()
+    if hinted is not None:
+        return hinted
     env = _shadow_env(obs["task_id"])
     want = {v: decode_jpeg(obs["images"][v]).astype(np.int16) for v in ("left", "right")}
     seeds = _parse_range(os.environ.get("RC_ORACLE_SEEDS", "0-19"))
@@ -187,6 +190,46 @@ def _match_shadow(obs: dict[str, Any]):
     _log(f"oracle: {obs['task_id']} is seed {seed} ({profile}), image error {err:.2f}, "
          f"matched in {time.monotonic() - t0:.1f} s")
     return env, seed, profile
+
+
+def _hinted_shadow():
+    """Local judge (task 17): RC_JUDGE_HINT names a JSON file rewritten before every episode with
+    {"task_id", "seed", "profile"} (the real task id: variants arrive as "1".."4" on the wire). With it the
+    shadow is built for that task (from RC_TASK_PACKS when it is not a public one) and reset to that seed and
+    profile, no image matching. None without a hint (or if it cannot be used: matching takes over)."""
+    path = os.environ.get("RC_JUDGE_HINT")
+    if not path or not Path(path).is_file():
+        return None
+    try:
+        import json
+
+        hint = json.loads(Path(path).read_text())
+        task_id, seed, profile = str(hint["task_id"]), int(hint["seed"]), str(hint.get("profile") or "public")
+        env = _ENVS.get(task_id)
+        if env is None:
+            from rc_engine.tasks import tabletop
+
+            packs = os.environ.get("RC_TASK_PACKS")
+            if task_id in tabletop.PUBLIC_IDS or not packs:
+                env = _shadow_env(task_id)
+            else:
+                entry = json.loads((Path(packs) / f"{task_id}.json").read_text())
+                env = _ENVS[task_id] = tabletop.TabletopEnv(tabletop.TableTask.from_pack(entry, Path(packs)))
+        if profile == "eval" and not _HINT_STATE.get("eval"):
+            from rc_engine.tasks import variation
+
+            variation.load_eval_profile(Path(os.environ["RC_TASK_PACKS"]))
+            _HINT_STATE["eval"] = True
+        env.render = True
+        env.reset(seed, {"profile": profile})
+        _log(f"oracle: judge hint {task_id} seed {seed} ({profile})")
+        return env, seed, profile
+    except Exception as exc:
+        _log(f"oracle: judge hint unusable ({exc!r}); matching the step-0 images instead")
+        return None
+
+
+_HINT_STATE: dict[str, bool] = {}
 
 
 def truth_estimate(env):
@@ -293,12 +336,14 @@ _DETECTOR = "classical"
 def _estimator_load(weights: Path, config: dict | None = None) -> None:
     """Pick the detector for estimate mode: env RC_DETECTOR, else "detector" in /weights/policy.json, else the
     keypoint network when its weights are mounted (/weights[/perception]/model.safetensors + config.json),
-    else the classical detector (perception/classical.py, no weights)."""
+    else classical+w3joe when /weights/w3joe/detector.pt is mounted, else the classical detector
+    (perception/classical.py, no weights)."""
     global _ESTIMATOR, _DETECTOR
     root = weights / "perception" if (weights / "perception" / "config.json").is_file() else weights
     has_net = (root / "config.json").is_file() and (root / "model.safetensors").is_file()
     want = (os.environ.get("RC_DETECTOR") or str((config or {}).get("detector") or "")).lower()
-    _DETECTOR = want or ("network" if has_net else "classical")
+    w3joe = (weights / "w3joe" / "detector.pt").is_file()  # the organisers' detector as class voter (task 16)
+    _DETECTOR = want or ("network" if has_net else "classical+w3joe" if w3joe else "classical")
     if _DETECTOR.startswith("classical"):  # "classical" or "classical+w3joe" (box-detector votes on the classes)
         os.environ["RC_DETECTOR"] = _DETECTOR  # perception.estimator.estimate_classical reads the variant from it
         try:
@@ -380,19 +425,35 @@ def with_text_goals(scene, obs: dict[str, Any]):
     RC_TEXT_GOALS=0 turns this off."""
     if scene is None or os.environ.get("RC_TEXT_GOALS", "1") == "0":
         return scene
+    instruction = obs.get("instruction") or ""
+    image = [dict(t) for t in scene.targets or []]
     try:
-        _relabel_missing_kind(scene.parts, obs.get("instruction") or "")
+        _relabel_missing_kind(scene.parts, instruction)
         text = text_targets(scene.parts, obs.get("instruction"))
     except Exception as exc:  # never lose the episode over the parser
         _log(f"text goals failed ({exc!r}); keeping the goal-image targets")
         return scene
+    # For the arm twin's survey of uncertain parts (perception/twin.py): the same reading again, on the parts
+    # as a close look has corrected them.
+    scene.image_targets = image
+    scene.reread_goals = lambda parts: read_goals(parts, image, instruction)
     if text:
-        text = _which_part_from_image(text, scene.targets, obs.get("instruction") or "")
+        text = _which_part_from_image(text, scene.targets, instruction)
         text = _keep_image_seats(text, scene.targets)
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
              f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
         scene.targets = text
     return scene
+
+
+def read_goals(parts: list, image: list[dict], instruction: str) -> list[dict]:
+    """The targets for `parts` exactly as with_text_goals reads them (relabel, text, goal views); the goal-view
+    targets when the text names nothing. `parts`: objects with kit_id and pos (kit_id may be relabelled in place)."""
+    _relabel_missing_kind(parts, instruction)
+    text = text_targets(parts, instruction)
+    if not text:
+        return [dict(t) for t in image]
+    return _keep_image_seats(_which_part_from_image(text, image, instruction), image)
 
 
 def _keep_image_seats(text: list[dict], image: list[dict]) -> list[dict]:
@@ -492,8 +553,9 @@ class EstimatePlanner:
             scene = estimate_scene(obs)
         if scene is None:
             return HoldPlanner()
+        parts = [(p.kit_id, round(float(getattr(p, "conf", 1.0) or 0.0), 2), getattr(p, "state", "")) for p in scene.parts]
         _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
-             f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
+             f"parts {parts}, targets {scene.targets}"[:900])
         try:
             from perception.twin import TwinPlanner
         except ImportError as exc:
@@ -626,33 +688,3 @@ class SmolVLAPlanner:
             self.target = self.target + delta
             out.append({"values": delta.tolist(), "gripper": float(np.clip(row[6] / 0.8, 0.0, 1.0))})
         return out
-
-
-# ---------------------------------------------------------------------------------------- engine twin
-# Appended by perception/build_twin.py (task 18): estimate mode -> EngineTwinPlanner (the organisers' engine,
-# vendored as rc_twin_engine, rebuilt from the scene estimate) unless RC_TWIN / policy.json "twin" says "arm".
-_start_before_twin = EstimatePlanner.start.__func__
-
-
-def _twin_start(cls, obs: dict[str, Any], config: dict) -> Planner:
-    if (os.environ.get("RC_TWIN") or str((config or {}).get("twin") or "") or "engine").lower() != "engine":
-        return _start_before_twin(cls, obs, config)
-    for key, env in (("motion", "RC_MOTION"), ("look", "RC_TWIN_LOOK")):  # policy.json can set these too
-        if (config or {}).get(key) is not None:
-            os.environ.setdefault(env, str(config[key]))
-    global PLAN_ON_GOALS
-    PLAN_ON_GOALS = True  # text_targets also gives "washer on the bolt" (seat "", on): the engine twin plans it
-    t0 = time.monotonic()
-    scene = estimate_scene(obs)
-    if scene is None:
-        return HoldPlanner()
-    _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
-         f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
-    try:
-        from perception.engine_twin import EngineTwinPlanner
-    except ImportError as exc:
-        raise RuntimeError(f"perception.engine_twin is not importable: {exc}") from exc
-    return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
-
-
-EstimatePlanner.start = classmethod(_twin_start)

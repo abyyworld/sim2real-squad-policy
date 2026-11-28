@@ -28,6 +28,7 @@ threshold, RC_GRASP_RETRIES the retries per part.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from typing import Callable, Iterator
@@ -250,29 +251,27 @@ def make_retry_expert(base=None):
                 return
             raise GraspMissed(name, stage, g)
 
-        # ---- wrapped primitives
-        def gripper(self, value: float, steps: int | None = None) -> Iterator[dict]:
-            if steps is None:
-                yield from super().gripper(value)
-            else:
-                yield from super().gripper(value, steps)
+        # ---- wrapped primitives (every override passes its arguments through untouched, so new expert
+        # arguments keep working)
+        def gripper(self, value: float, *args, **kwargs) -> Iterator[dict]:
+            yield from super().gripper(value, *args, **kwargs)
             if value == CLOSED and self._grasp is not None:
                 yield from self._check("close")
 
-        def lift(self, xy, rot) -> Iterator[dict]:
-            yield from super().lift(xy, rot)
+        def lift(self, *args, **kwargs) -> Iterator[dict]:
+            yield from super().lift(*args, **kwargs)
             if self._grasp is not None:
                 try:
                     yield from self._check("lift")
                 finally:
                     self._grasp = None
 
-        def pick(self, name: str) -> Iterator[dict]:
+        def pick(self, name: str, *args, **kwargs) -> Iterator[dict]:
             """The tray path's grasp (grasp point re-read from the scene on every try)."""
             for _ in range(2 * self.max_retries + 2):
                 self._grasp = name
                 try:
-                    yield from super().pick(name)
+                    yield from super().pick(name, *args, **kwargs)
                     return
                 except GraspMissed as miss:
                     self._grasp = None
@@ -280,12 +279,12 @@ def make_retry_expert(base=None):
                         yield from self.recover(miss)
                     except PoseChanged:
                         yield from self.lay_down(name)  # stands now: lay it flat (then looked at again)
-            yield from super().pick(name)
+            yield from super().pick(name, *args, **kwargs)
 
-        def pick_at(self, point, yaw, width, min_pad_z: float = 0.008, name: str | None = None,
-                    raise_: float | None = None) -> Iterator[dict]:
+        def pick_at(self, point, yaw, *args, **kwargs) -> Iterator[dict]:
+            name = _PICK_AT_SIG.bind(self, point, yaw, *args, **kwargs).arguments.get("name")
             if name is None:
-                yield from super().pick_at(point, yaw, width, min_pad_z, name, raise_)
+                yield from super().pick_at(point, yaw, *args, **kwargs)
                 return
             point = np.asarray(point, float)
             while True:
@@ -293,7 +292,7 @@ def make_retry_expert(base=None):
                 self._grasp = name
                 self._plan = point
                 try:
-                    yield from super().pick_at(point, yaw, width, min_pad_z, name, raise_)
+                    yield from super().pick_at(point, yaw, *args, **kwargs)
                     return
                 except GraspMissed as miss:
                     self._grasp = None
@@ -308,26 +307,26 @@ def make_retry_expert(base=None):
                              f"axis {np.round(rot1[:, 0], 2).tolist()} (was {np.round(rot0[:, 0], 2).tolist()})")
 
         # ---- goal routines start over when the part now rests differently
-        def _restartable(self, routine, goal) -> Iterator[dict]:
+        def _restartable(self, routine, goal, *args, **kwargs) -> Iterator[dict]:
             for _ in range(self.max_retries + 1):
                 try:
-                    yield from routine(goal)
+                    yield from routine(goal, *args, **kwargs)
                     return
                 except PoseChanged:
                     self.mark(f"restart {goal.part}")
-            yield from routine(goal)
+            yield from routine(goal, *args, **kwargs)
 
-        def bolt_to_hole(self, goal) -> Iterator[dict]:
-            yield from self._restartable(super().bolt_to_hole, goal)
+        def bolt_to_hole(self, goal, *args, **kwargs) -> Iterator[dict]:
+            yield from self._restartable(super().bolt_to_hole, goal, *args, **kwargs)
 
-        def flat_to_seat(self, goal) -> Iterator[dict]:
-            yield from self._restartable(super().flat_to_seat, goal)
+        def flat_to_seat(self, goal, *args, **kwargs) -> Iterator[dict]:
+            yield from self._restartable(super().flat_to_seat, goal, *args, **kwargs)
 
-        def bolt_standing_in_tray(self, goal) -> Iterator[dict]:
-            yield from self._restartable(super().bolt_standing_in_tray, goal)
+        def bolt_standing_in_tray(self, goal, *args, **kwargs) -> Iterator[dict]:
+            yield from self._restartable(super().bolt_standing_in_tray, goal, *args, **kwargs)
 
-        def free_spot(self, near) -> np.ndarray:
-            self._last_spot = super().free_spot(near)
+        def free_spot(self, *args, **kwargs) -> np.ndarray:
+            self._last_spot = super().free_spot(*args, **kwargs)
             return self._last_spot
 
         # ---- recovery
@@ -449,6 +448,8 @@ def make_retry_expert(base=None):
             if self._apply_seen(name, seen):
                 raise PoseChanged(name)
 
+    _PICK_AT_SIG = inspect.signature(base.pick_at)
+    RetryExpert.__module__ = base.__module__
     return RetryExpert
 
 

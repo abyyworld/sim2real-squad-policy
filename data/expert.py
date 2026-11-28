@@ -22,11 +22,17 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 from dataclasses import dataclass
 from typing import Iterator
 
 import mujoco
 import numpy as np
+
+try:  # as package data.expert (the judged image) or with data/ on sys.path (scripts here)
+    from . import reach as reachmod
+except ImportError:
+    import reach as reachmod
 
 STEP_MAX = 0.04  # rad per 50 ms step, under the 0.05 clamp
 FAST = 0.04
@@ -297,6 +303,12 @@ class Expert:
                 yield from self._emit(step / k, self.grip)
             if stop_on_contact and np.max(np.abs(self.env.data.qpos[:6] - self.env.target)) > self.p.contact_lag:
                 self.mark("contact stop")
+                if os.environ.get("RC_CONTACT_DEBUG") == "1":  # task 28: where and why a slow descent ended
+                    lag = self.env.data.qpos[:6] - self.env.target
+                    print(f"[expert] contact stop at action {len(self.log)}: lag {np.round(lag, 4).tolist()}, "
+                          f"palm z target {self.fk(self.env.target)[0][2]:.4f} / measured "
+                          f"{self.fk(self.env.data.qpos[:6])[0][2]:.4f} / goal {pos[2]:.4f}, f {f:.2f}",
+                          file=sys.stderr, flush=True)
                 yield from self._emit(self.env.data.qpos[:6] - self.env.target, self.grip)  # back off to where it is
                 return
 
@@ -452,6 +464,15 @@ class Expert:
         palm_z = grasp_palm_z(float(g[2]), grip_w, 0.006 if part.shape != "bolt" else 0.008, self.p.grasp_raise)
         step = {"washer": math.radians(15), "nut": math.pi / 3}.get(part.shape)
         rot = _top_down(self.clear_yaw(g, palm_z, yaw, step))
+        if not reachmod.top_down_ok(self, g, palm_z, rot):  # near the base: tilted grasp, or nudge it out first
+            def again():
+                g2, yaw2 = self.grasp_point(name)
+                return g2, yaw2, grasp_palm_z(float(g2[2]), grip_w, 0.006 if part.shape != "bolt" else 0.008,
+                                              self.p.grasp_raise)
+            if (yield from reachmod.pick_reachable(self, g, yaw, grip_w, palm_z, name=name, yaw_step=step,
+                                                   regrasp=again,
+                                                   contact_stop=part.thickness > 0.008 or part.shape == "bolt")):
+                return
         above = np.array([g[0], g[1], palm_z + self.p.approach_dz])
         yield from self.gripper(OPEN, 4)
         # Rise, travel at transfer height, come straight down: a direct joint move can sweep through the fixture.
@@ -564,6 +585,10 @@ class Expert:
             if z_high is None and zc is not None:
                 rot, z_high = cand, zc
         z_high = z_high or 0.19
+        if not reachmod.top_down_ok(self, point, palm_z, rot):  # near the base: tilted grasp instead
+            if (yield from reachmod.pick_reachable(self, point, yaw, width, palm_z, name=name, yaw_step=yaw_step,
+                                                   contact_stop=float(point[2]) > 0.006)):
+                return
         high = np.array([point[0], point[1], z_high])
         thin = float(point[2]) <= 0.006  # a washer flat on the table: open fully so the pads sweep in from above it
         yield from self.gripper(OPEN if thin else self.open_for(width), 4)
@@ -737,13 +762,19 @@ class Expert:
         pts = self.scene.bolt_points(name)
         low_is_head = pts["head"][2] < pts["tip"][2]
         d_low = abs(part.head_local_x if low_is_head else part.tip_x)  # body origin to the low end
-        targets, centres = [], []
+        targets, centres, ups = [], [], []
         for tilt in (math.radians(30), math.radians(45)):
             for a in np.linspace(0, 2 * math.pi, 8, endpoint=False):
                 up = np.array([math.cos(a) * math.cos(tilt), math.sin(a) * math.cos(tilt), math.sin(tilt)])
                 x_new = -up if low_is_head else up  # body +x points at the head
                 targets.append(self._turn(rot[:, 0], x_new) @ rot)
                 centres.append(np.array([spot[0], spot[1], 0.015 + d_low * math.sin(tilt)]))
+                ups.append(up)
+        # A standing bolt falls toward its top end: not onto the fixture to lean again (leaning ones: no gain).
+        away = reachmod.falls_away(self, spot, ups)
+        if any(away) and axis[2] > 0.9:
+            targets = [t for t, k in zip(targets, away) if k]
+            centres = [c for c, k in zip(centres, away) if k]
         yield from self.place_poses(name, centres, targets, release_dz=0.0, open_width=part.across_flats)
 
     def bolt_to_hole(self, goal) -> Iterator[dict]:

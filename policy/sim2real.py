@@ -5,8 +5,8 @@ Per episode (keyed by episode_id) a background producer builds a planner from th
   - it takes up to CHUNK (16) queued actions, waiting at most RC_WAIT_MS (default 40 ms) for the first,
     so every reply fits the real arm's 100 ms limit; with nothing queued it sends a 1-step hold;
   - it tracks the commanded target itself (step-0 proprio.joint_pos + every delta sent) and holds while
-    the arm lags more than TRACK_GUARD rad (the real runner fails at 0.25), re-basing on the measured joints
-    if the lag does not clear;
+    the arm lags more than TRACK_GUARD rad (the real runner fails at 0.25), pulling the commanded target
+    back to the measured joints with real steps if the lag does not clear;
   - each value is clipped to 0.049 rad (a step over 0.05 may fail an episode on the real arm), then
     policy/safety.py keeps J1/J3 in range, every joint origin in the safety box and the flange under
     0.5 m/s (the protective stop is 0.6); motion it defers is sent before the next queued action;
@@ -157,11 +157,23 @@ class Session:
         if lag > TRACK_GUARD:
             self.guard_holds += 1
             if self.guard_holds >= REBASE_AFTER:
-                _log(f"{self.episode_id}: step {step}: lag {lag:.3f} rad did not clear; re-basing on joint_pos")
-                self.q_cmd = joint_pos.copy()
-                self.guard_holds = 0
-            reply = _hold(self.grip)
+                # The lag did not clear by waiting (the arm is held by a contact). The runner's commanded
+                # target only moves by our deltas, so pull it back to the measured joints with a real step
+                # (audit bug B: overwriting q_cmd here left it permanently off the runner's target). The
+                # planner sees the pulled-back target in its next observation ("_target").
+                if self.guard_holds == REBASE_AFTER:
+                    _log(f"{self.episode_id}: step {step}: lag {lag:.3f} rad did not clear; pulling the target back")
+                back, _ = self.safety.step(self.q_cmd, np.clip(joint_pos - self.q_cmd, -MAX_DELTA, MAX_DELTA))
+                self.q_cmd = self.q_cmd + back
+                self.carry = np.zeros(6)
+                reply = {"type": "action_chunk",
+                         "actions": [{"type": "joint_delta", "values": [float(v) for v in back], "gripper": self.grip}]}
+            else:
+                reply = _hold(self.grip)
             self.holds += 1
+            with self.cond:
+                if self.latest[0] == step:
+                    self.latest = (step, {**self.latest[1], "_target": (self.q_cmd + self.carry).tolist()})
         else:
             self.guard_holds = 0
             with self.cond:
@@ -264,35 +276,3 @@ class Sim2RealPolicy(Policy):
                     del self.sessions[old.episode_id]
                 s = self.sessions[episode_id] = Session(episode_id, obs, self.mode, self.config)
             return s
-
-
-# ---------------------------------------------------------------------------------------- engine twin
-# Appended by perception/build_twin.py (task 18): every observation handed to a closed-loop planner says how
-# many planner actions the arm had applied when it was taken (holds are steps the planner never produced).
-_reply_before_stamp = Session.reply
-
-
-def _reply_stamped(self, step, joint_pos, obs=None):
-    if obs is not None and "_applied" not in obs:
-        obs["_applied"] = self.sent
-    return _reply_before_stamp(self, step, joint_pos, obs)
-
-
-Session.reply = _reply_stamped
-
-# How long /act may wait for the planner (RC_WAIT_MS) can also come from /weights/policy.json ("wait_ms"): the
-# judged sim is lockstep, so a long wait costs no steps (only /act budget) and replaces the hold steps that
-# land in the middle of a planned move; the real arm needs the short default (replies under 100 ms).
-_load_before_twin = Sim2RealPolicy.load
-
-
-def _load_with_wait(self) -> None:
-    global WAIT_S
-    _load_before_twin(self)
-    ms = os.environ.get("RC_WAIT_MS") or self.config.get("wait_ms")
-    if ms:
-        WAIT_S = float(ms) / 1000.0
-        _log(f"/act waits up to {1e3 * WAIT_S:.0f} ms for the planner")
-
-
-Sim2RealPolicy.load = _load_with_wait
