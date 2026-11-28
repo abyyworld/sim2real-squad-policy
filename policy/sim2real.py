@@ -1,23 +1,25 @@
 """Sim2Real Squad policy: scene estimate at step 0 -> scripted expert plan -> 16-step action chunks.
 
-Per episode (keyed by episode_id):
-  1. a scene source turns the step-0 observation into a planner (policy/sources.py):
-       oracle   - local testing only: a shadow copy of the organisers' engine at the same seed, found by
-                  matching the step-0 images; Komiljon's expert (data/expert.py) runs on it in lockstep.
-       estimate - the judged path: perception.estimator.estimate(obs) -> SceneEstimate -> expert.
-                  Until the estimator and the expert's scene interface (tasks 09, 11) land it holds.
-       hold     - zero deltas, gripper held where it is.
-  2. every /act returns the next CHUNK (16) joint deltas from that planner as one action_chunk.
-Any planner failure falls back to holding, so a request never fails.
+Per episode (keyed by episode_id) a background producer builds a planner from the first observation
+(policy/sources.py) and keeps an action queue filled ahead of the arm. /act never computes a plan:
+  - it takes up to CHUNK (16) queued actions, waiting at most RC_WAIT_MS (default 80 ms) for the first,
+    so every reply fits the real arm's 100 ms limit; with nothing queued it sends a 1-step hold;
+  - it tracks the commanded target itself (step-0 proprio.joint_pos + every delta sent) and holds while
+    the arm lags more than TRACK_GUARD rad (the real runner fails at 0.25), re-basing on the measured joints
+    if the lag does not clear;
+  - each value is clipped to 0.049 rad (a step over 0.05 may fail an episode on the real arm);
+  - a repeated (episode_id, step) gets the same reply; any planner error holds, never an HTTP 500.
+Nothing branches on sim vs real: no request field says which, and both send wrist/left/right.
 
-Mode: env RC_MODE (oracle | estimate | hold), else "mode" in /weights/policy.json, else estimate.
-The action contract (rc_engine/schema.py): action_chunk of 1..16 joint_delta {values: 6 rad, |v| <= 0.05,
-gripper: 0 closed .. 1 open}. Deltas add to the engine's commanded joint target, which starts at
-HOME_Q (rc_engine/embodiment.py), not at docs/api.md's stale pose.
+Mode: env RC_MODE (oracle | estimate | smolvla | hold), else "mode" in /weights/policy.json, else smolvla
+when /weights holds a SmolVLA checkpoint, else estimate.
+Contract (rc_engine/schema.py): action_chunk of 1..16 joint_delta {values: 6 rad, gripper: 0 closed .. 1 open};
+deltas add to the commanded target, which starts at the arm's step-0 joints.
 """
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import sys
@@ -26,9 +28,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 try:  # inside the judged image, or with the starter's rc_sdk on the path
     from rc_sdk.policy import Policy
-except ImportError:  # pragma: no cover - local use without the SDK
+except ImportError:  # local use without the SDK
     class Policy:  # type: ignore[no-redef]
         def load(self) -> None: ...
         def act(self, obs: dict[str, Any]) -> dict[str, Any]: ...
@@ -43,8 +47,11 @@ for p in (ROOT, ROOT.parent):
 from . import sources  # noqa: E402
 
 CHUNK = int(os.environ.get("RC_CHUNK", "16"))
-MAX_DELTA = 0.049  # under the 0.05 rad clamp
-HOME_Q = (-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307)
+WAIT_S = float(os.environ.get("RC_WAIT_MS", "80")) / 1000.0
+AHEAD = 64  # actions the producer keeps queued
+MAX_DELTA = 0.049
+TRACK_GUARD = 0.15  # rad of lag between our commanded target and the measured joints
+REBASE_AFTER = 20  # consecutive guard holds before re-basing the target on the measured joints
 MAX_SESSIONS = 8
 
 
@@ -56,19 +63,108 @@ def weights_dir() -> Path:
     return Path(os.environ.get("RC_WEIGHTS_DIR") or "/weights")
 
 
-class Session:
-    """One episode: a planner, the step we expect next, and simple timing stats."""
+def _hold(grip: float) -> dict[str, Any]:
+    return {"type": "action_chunk", "actions": [{"type": "joint_delta", "values": [0.0] * 6, "gripper": grip}]}
 
-    def __init__(self, episode_id: str, planner: sources.Planner) -> None:
+
+class Session:
+    """One episode: producer thread + action queue, our commanded target, replies by step."""
+
+    def __init__(self, episode_id: str, obs: dict[str, Any], mode: str, config: dict) -> None:
+        p = obs["proprio"]
         self.episode_id = episode_id
-        self.planner = planner
-        self.lock = threading.Lock()
-        self.next_step = 0
-        self.grip = 1.0
-        self.cache: dict[int, dict] = {}  # step -> reply, so a repeated request gets the same answer
-        self.calls = 0
-        self.act_s = 0.0
+        self.q_cmd = np.asarray(p["joint_pos"], float).copy()
+        self.grip = float(p.get("gripper", 1.0))
+        self.lock = threading.Lock()  # one request at a time per episode
+        self.cond = threading.Condition()
+        self.queue: collections.deque = collections.deque()
+        self.finished = False  # the producer will add nothing more
+        self.stop = False
+        self.replies: dict[int, tuple[np.ndarray, dict]] = {}  # step -> (q_cmd before, reply)
+        self.guard_holds = 0
+        self.calls = self.holds = self.sent = 0
+        self.max_act_ms = 0.0
+        self.latest: tuple[int, dict] = (int(obs.get("step", 0)), obs)  # newest observation, for closed-loop planners
         self.created = time.monotonic()
+        self.thread = threading.Thread(target=self._produce, args=(obs, mode, config), daemon=True,
+                                       name=f"sim2real-{episode_id[:16]}")
+        self.thread.start()
+
+    # ---------------------------------------------------------------- producer
+    def _produce(self, obs: dict[str, Any], mode: str, config: dict) -> None:
+        t0 = time.monotonic()
+        try:
+            planner = sources.make_planner(mode, obs, config)
+            _log(f"{self.episode_id}: task {obs.get('task_id')!r}, planner {type(planner).__name__} "
+                 f"ready in {time.monotonic() - t0:.2f} s")
+            used = -1
+            while not self.stop and not planner.done:
+                with self.cond:
+                    if getattr(planner, "closed_loop", False):
+                        # one chunk at a time, each from an observation newer than the last one used
+                        while (self.queue or self.latest[0] <= used) and not self.stop:
+                            self.cond.wait(0.5)
+                        used, obs_now = self.latest
+                    else:
+                        while len(self.queue) >= AHEAD and not self.stop:
+                            self.cond.wait(0.5)
+                        obs_now = None
+                if self.stop:
+                    break
+                batch = planner.produce(CHUNK, obs_now)
+                with self.cond:
+                    self.queue.extend(batch)
+                    self.cond.notify_all()
+        except Exception as exc:
+            _log(f"{self.episode_id}: planner failed ({exc!r}); holding after the queued actions")
+        finally:
+            with self.cond:
+                self.finished = True
+                self.cond.notify_all()
+
+    # ---------------------------------------------------------------- replies
+    def reply(self, step: int, joint_pos: np.ndarray, obs: dict[str, Any] | None = None) -> dict[str, Any]:
+        if obs is not None and step > self.latest[0]:
+            with self.cond:
+                self.latest = (step, obs)
+                self.cond.notify_all()
+        if step in self.replies:  # the same request again: same answer, same target
+            before, reply = self.replies[step]
+            self.q_cmd = before + sum(np.asarray(a["values"]) for a in reply["actions"])
+            return reply
+        before = self.q_cmd.copy()
+        lag = float(np.max(np.abs(self.q_cmd - joint_pos)))
+        if lag > TRACK_GUARD:
+            self.guard_holds += 1
+            if self.guard_holds >= REBASE_AFTER:
+                _log(f"{self.episode_id}: step {step}: lag {lag:.3f} rad did not clear; re-basing on joint_pos")
+                self.q_cmd = joint_pos.copy()
+                self.guard_holds = 0
+            reply = _hold(self.grip)
+            self.holds += 1
+        else:
+            self.guard_holds = 0
+            with self.cond:
+                if not self.queue and not self.finished:
+                    self.cond.wait_for(lambda: self.queue or self.finished, timeout=WAIT_S)
+                n = min(CHUNK, len(self.queue))
+                actions = [self.queue.popleft() for _ in range(n)]
+                self.cond.notify_all()
+            if not actions:
+                reply = _hold(self.grip)
+                self.holds += 1
+            else:
+                out = []
+                for a in actions:
+                    values = [max(-MAX_DELTA, min(MAX_DELTA, float(v))) for v in a["values"]]
+                    self.grip = max(0.0, min(1.0, float(a["gripper"])))
+                    out.append({"type": "joint_delta", "values": values, "gripper": self.grip})
+                    self.q_cmd = self.q_cmd + np.asarray(values)
+                reply = {"type": "action_chunk", "actions": out}
+                self.sent += len(out)
+        self.replies = {k: v for k, v in self.replies.items() if k >= step - 64}
+        self.replies[step] = (before, reply)
+        return reply
 
 
 class Sim2RealPolicy(Policy):
@@ -78,69 +174,43 @@ class Sim2RealPolicy(Policy):
         self.lock = threading.Lock()
         self.config: dict[str, Any] = {}
 
-    # ------------------------------------------------------------------ lifecycle
     def load(self) -> None:
         cfg = weights_dir() / "policy.json"
         if cfg.is_file():
             self.config = json.loads(cfg.read_text())
-        self.mode = os.environ.get("RC_MODE") or self.config.get("mode") or "estimate"
-        _log(f"mode {self.mode}, chunk {CHUNK}, weights {weights_dir()}")
-        sources.prepare(self.mode, self.config)
+        self.mode = (os.environ.get("RC_MODE") or self.config.get("mode") or sources.detect_mode(weights_dir())
+                     or "estimate")
+        _log(f"mode {self.mode}, chunk {CHUNK}, wait {1e3 * WAIT_S:.0f} ms, weights {weights_dir()}")
+        sources.prepare(self.mode, self.config, weights_dir())
 
-    # ------------------------------------------------------------------ act
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
         episode_id, step = str(obs.get("episode_id")), int(obs.get("step", 0))
-        session = self._session(episode_id, step, obs)
-        with session.lock:
-            if step in session.cache:
-                return session.cache[step]
-            if step != session.next_step:
-                _log(f"{episode_id}: step {step}, expected {session.next_step}; planner resyncs")
-            try:
-                actions = session.planner.next_chunk(obs, CHUNK)
-            except Exception as exc:  # never fail a request: hold instead
-                _log(f"{episode_id} step {step}: planner failed ({exc!r}); holding from here")
-                session.planner = sources.HoldPlanner(session.grip)
-                actions = session.planner.next_chunk(obs, CHUNK)
-            reply = self._chunk(actions, session)
-            session.next_step = step + len(reply["actions"])
-            session.cache = {step: reply}
-            session.calls += 1
-            session.act_s += time.monotonic() - t0
-            if session.calls % 10 == 0:
-                _log(f"{episode_id}: {session.calls} calls, step {step}, mean act {1e3 * session.act_s / session.calls:.1f} ms")
+        try:
+            session = self._session(episode_id, obs)
+            with session.lock:
+                reply = session.reply(step, np.asarray(obs["proprio"]["joint_pos"], float), obs)
+                ms = 1e3 * (time.monotonic() - t0)
+                session.calls += 1
+                session.max_act_ms = max(session.max_act_ms, ms)
+                if session.calls % 25 == 0:
+                    _log(f"{episode_id}: step {step}, {session.calls} calls, {session.sent} actions sent, "
+                         f"{session.holds} holds, max act {session.max_act_ms:.0f} ms")
             return reply
+        except Exception as exc:  # never an HTTP 500: that ends the repetition as a team failure
+            _log(f"{episode_id} step {step}: act failed ({exc!r}); holding")
+            grip = float(obs.get("proprio", {}).get("gripper", 1.0))
+            return _hold(max(0.0, min(1.0, grip)))
 
-    def _session(self, episode_id: str, step: int, obs: dict[str, Any]) -> Session:
+    def _session(self, episode_id: str, obs: dict[str, Any]) -> Session:
         with self.lock:
             s = self.sessions.get(episode_id)
-            if s is not None:
-                return s
-            if len(self.sessions) >= MAX_SESSIONS:  # drop the oldest episode
-                oldest = min(self.sessions.values(), key=lambda x: x.created)
-                del self.sessions[oldest.episode_id]
-        t0 = time.monotonic()
-        try:
-            planner = sources.make_planner(self.mode, obs, self.config)
-        except Exception as exc:
-            _log(f"{episode_id}: no planner ({exc!r}); holding")
-            planner = sources.HoldPlanner(float(obs.get("proprio", {}).get("gripper", 1.0)))
-        _log(f"{episode_id}: new episode at step {step}, task {obs.get('task_id')!r}, "
-             f"planner {type(planner).__name__} in {time.monotonic() - t0:.2f} s")
-        s = Session(episode_id, planner)
-        s.next_step = step
-        with self.lock:
-            return self.sessions.setdefault(episode_id, s)
-
-    @staticmethod
-    def _chunk(actions: list[dict], session: Session) -> dict[str, Any]:
-        out = []
-        for a in actions[:CHUNK]:
-            values = [max(-MAX_DELTA, min(MAX_DELTA, float(v))) for v in a["values"]]
-            grip = max(0.0, min(1.0, float(a["gripper"])))
-            session.grip = grip
-            out.append({"type": "joint_delta", "values": values, "gripper": grip})
-        if not out:
-            out = [{"type": "joint_delta", "values": [0.0] * 6, "gripper": session.grip}]
-        return {"type": "action_chunk", "actions": out}
+            if s is None:
+                if len(self.sessions) >= MAX_SESSIONS:  # drop the oldest episode
+                    old = min(self.sessions.values(), key=lambda x: x.created)
+                    old.stop = True
+                    with old.cond:
+                        old.cond.notify_all()
+                    del self.sessions[old.episode_id]
+                s = self.sessions[episode_id] = Session(episode_id, obs, self.mode, self.config)
+            return s
