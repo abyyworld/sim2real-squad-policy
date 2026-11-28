@@ -134,8 +134,11 @@ class Estimator:
             # and adds 2-3 spurious parts per episode (goal-kit id 99.2% public / 98.6% eval with it)
             from .net_post import refine
 
+            # RC_NET_METRIC=safe by default (kp-training, main >= 8f1177b): bolt length check; goal parts right on
+            # 102 unseen random tasks 78.8/69.1% -> 80.2/70.1% (public/eval), 47 tasks unchanged. "0" turns it off.
+            metric = os.environ.get("RC_NET_METRIC", "safe")
             dets = refine(dets, obs["proprio"]["joint_pos"], min_votes=float(os.environ.get("RC_NET_MIN_VOTES", "0.8")),
-                          real=real, metric=os.environ.get("RC_NET_METRIC", "") or False, info=info)
+                          real=real, metric=False if metric in ("", "0", "off") else metric, info=info)
         scene = scene_from_detections(dets, gdets, obs["proprio"]["joint_pos"], real=real)
         from .net_post import classical_targets, finish
 

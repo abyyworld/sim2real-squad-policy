@@ -400,11 +400,19 @@ def measure_heights(parts: list[dict], left_blobs: list[dict], cam_left: Camera,
     wrist and right views): the part's blob there is the one nearest the projection of its table position
     (each blob used once, nearest pairs first); p["h"] = top_height of that blob at the part's position."""
     pairs = []
+    own = {id(p["views"]["left"]): i for i, p in enumerate(parts) if "left" in p["views"]}
     for i, p in enumerate(parts):
+        if "left" in p["views"]:  # fused with a left blob already: that one
+            j = next((j for j, f in enumerate(left_blobs) if f is p["views"]["left"]), None)
+            if j is not None:
+                pairs.append((-1.0, i, j))
+            continue
         uv, ok = cam_left.project(np.array([[p["xy"][0], p["xy"][1], 0.01]]))
         if not ok[0]:
             continue
         for j, f in enumerate(left_blobs):
+            if id(f) in own:
+                continue
             d = float(np.hypot(f["uv"][0] - uv[0, 0], f["uv"][1] - uv[0, 1]))
             if d < max_px:
                 pairs.append((d, i, j))
@@ -473,6 +481,10 @@ def add_height_votes(parts: list[dict]) -> None:
         floor = min(per.values())
         p["ll"] = {c: v + per.get(c, floor) for c, v in p["ll"].items()}
         p["ll_h"] = per
+
+
+MAX_PART_WIDTH_MM = 110.0  # short-axis extent on the table plane (wrist, right: the widest kit blob is ~80; the
+# low left view smears a lying M30 bolt to ~150, so 2.5x there)
 
 
 def is_part(f: dict) -> bool:
@@ -590,9 +602,24 @@ def start_parts(rgb: np.ndarray, cam: Camera, exclude: np.ndarray | None = None,
     out = []
     for b in blobs(m, dv, sat, blocked):
         f = blob_features(b, cam)
-        if is_part(f):
+        if is_part(f) and f["wid"] <= MAX_PART_WIDTH_MM * (2.5 if view == "left" else 1.0):
             f["ll"] = class_loglik(f, view)
             f["xy"] = ray_plane(cam, np.array(f["uv"]), 0.01)[:2]
+            if view == "left":
+                # A low side view: the centroid's ray at a fixed height lands far off for a tall part. Use the
+                # blob's foot (its lowest pixels, where the part meets the table), half the part's width deeper.
+                pix = f["pix"]
+                bottom = pix[pix[:, 0] >= pix[:, 0].max() - 1]
+                foot = ray_plane(cam, np.array([bottom[:, 1].mean() + 0.5, bottom[:, 0].max() + 1.0]), 0.0)[:2]
+                r = foot - cam.pos[:2]
+                r /= max(float(np.linalg.norm(r)), 1e-9)
+                xy = foot + r * min(f["wid"], 70.0) / 2000.0
+                for _ in range(2):  # then: the blob's centroid is about half its height up; height from this xy
+                    h = top_height(pix, cam, xy)
+                    if not np.isfinite(h):
+                        break
+                    xy = ray_plane(cam, np.array(f["uv"]), min(max(h, 0.002), 0.13) / 2)[:2]
+                f["xy"] = xy
             out.append(f)
     return out
 
@@ -612,6 +639,15 @@ def _ray_gap(cam_a: Camera, uv_a, cam_b: Camera, uv_b) -> tuple[float, np.ndarra
 
 
 OUTLIER_LL = -15.0  # a blob's best class log-likelihood below this: the blob is not one clean part
+LEFT_WEIGHT = 0.3
+
+
+def best_view(part: dict) -> tuple[str, dict]:
+    """The view to read a part's position and ends from: one that shows it whole (not cut by the image edge,
+    the gripper or the fixture) if there is one; wrist before right before left."""
+    order = sorted(part["views"].items(), key=lambda vf: (bool(vf[1].get("touch")), ("wrist", "right", "left").index(vf[0])
+                                                          if vf[0] in ("wrist", "right", "left") else 9))
+    return order[0]
 
 
 def fuse_parts(views: dict[str, list[dict]], cams: dict[str, Camera], max_gap: float = 0.02,
@@ -633,6 +669,18 @@ def fuse_parts(views: dict[str, list[dict]], cams: dict[str, Camera], max_gap: f
                     pairs.append((gap, i, j, mid))
                 elif float(np.linalg.norm(p["xy"] - q["xy"])) < max_dist:
                     pairs.append((max_gap + float(np.linalg.norm(p["xy"] - q["xy"])), i, j, None))
+                elif view == "left":
+                    # The low left view: centroid rays of a long or tall part miss each other and its table
+                    # position is rough. Same part if the part's position (at a few heights) projects into
+                    # this blob's box in the left image.
+                    pix = p["pix"]
+                    r0, r1, c0, c1 = pix[:, 0].min() - 6, pix[:, 0].max() + 6, pix[:, 1].min() - 6, pix[:, 1].max() + 6
+                    pts = np.array([[q["xy"][0], q["xy"][1], z] for z in (0.005, 0.02, 0.04)])
+                    uv, _ = cams[view].project(pts)
+                    inside = (uv[:, 0] >= c0) & (uv[:, 0] <= c1) & (uv[:, 1] >= r0) & (uv[:, 1] <= r1)
+                    if inside.any():
+                        d = float(np.min(np.hypot(uv[:, 0] - p["uv"][0], uv[:, 1] - p["uv"][1])))
+                        pairs.append((2 * max_gap + max_dist + d * 1e-3, i, j, None))
         used_p, used_q = set(), set()
         for _, i, j, mid in sorted(pairs, key=lambda t: t[0]):
             if i in used_p or j in used_q:
@@ -642,17 +690,37 @@ def fuse_parts(views: dict[str, list[dict]], cams: dict[str, Camera], max_gap: f
             q = fused[j]
             q["views"][view] = parts[i]
             q["ll"] = {c: q["ll"][c] + parts[i]["ll"][c] for c in q["ll"]}
-            if mid is not None:
+            whole_pair = not parts[i].get("touch") and not any(f.get("touch") for v, f in q["views"].items() if v != view)
+            if mid is not None and "xyz" not in q and whole_pair:  # the first whole pair (wrist + right) is best
                 q["xyz"], q["xy"] = mid, mid[:2]
+            elif mid is not None and "xyz_cut" not in q:
+                q["xyz_cut"] = mid
         for i, p in enumerate(parts):
             if i not in used_p:
                 fused.append({"views": {view: p}, "ll": dict(p["ll"]), "xy": p["xy"]})
     # A view whose blob fits NO class (merged with a neighbour, a shadow or the fixture: its best class is still
     # far off) says nothing about the class: leave it out when another view explains the part.
+    # Likewise a blob cut by the image edge, the gripper or the fixture shows only part of the part (its size is
+    # a lower bound): it does not vote when another view shows the part whole.
+    # And the low left view smears every part along its line of sight and merges it with neighbours, shadows and
+    # sun stripes: when the wrist or right view shows the part whole, the left view only counts LEFT_WEIGHT.
     for q in fused:
-        good = [f for f in q["views"].values() if max(f["ll"].values()) >= OUTLIER_LL]
-        if good and len(good) < len(q["views"]):
-            q["ll"] = {c: sum(f["ll"][c] for f in good) for c in q["ll"]}
+        fs = list(q["views"].items())
+        good = [(v, f) for v, f in fs if max(f["ll"].values()) >= OUTLIER_LL]
+        whole = [(v, f) for v, f in good if not f.get("touch")]
+        use = whole or good
+        top_down = any(v != "left" for v, _ in use)
+        if use and (len(use) < len(fs) or (top_down and any(v == "left" for v, _ in use))):
+            q["ll"] = {c: sum(f["ll"][c] * (LEFT_WEIGHT if v == "left" and top_down else 1.0) for v, f in use)
+                       for c in q["ll"]}
+    for q in fused:  # not triangulated: the position of the best view that shows the part whole; a part cut in
+        if "xyz" not in q:  # every view (a bolt leaning on the fixture): where its cut blobs' rays meet
+            if "xyz_cut" in q and all(f.get("touch") for f in q["views"].values()):
+                q["xyz"], q["xy"] = q["xyz_cut"], q["xyz_cut"][:2]
+            else:
+                q["xy"] = best_view(q)[1]["xy"]
+    for q in fused:  # fits no kit class in any view: a sun stripe, a reflection, a merged or cut blob
+        q["unexplained"] = all(max(f["ll"].values()) < OUTLIER_LL for f in q["views"].values())
     # Blobs on the robot itself (base, shoulder: seen in the side view) are not parts. Real parts start no
     # nearer than 0.34 m to the base axis (2991 parts in new-engine renders), phantoms were all within 0.25 m.
     return [q for q in fused if np.hypot(q["xy"][0] - 0.0537, q["xy"][1] + 0.0214) > 0.30]
@@ -672,7 +740,7 @@ def part_detections(parts: list[dict], labels: list[str], cams: dict[str, Camera
             for n in names:
                 out.setdefault(view, []).append((INDEX[(cls, n)], float(f[keys[n]][0]), float(f[keys[n]][1]), score))
         if "wrist" not in p["views"]:
-            view, f = next(iter(p["views"].items()))
+            view, f = best_view(p)
             z = min(PART_CENTRE_Z.get(cls, {"": 0.01}).values())
             wc = cams["wrist"]
             for n in names:
@@ -689,10 +757,11 @@ def part_detections(parts: list[dict], labels: list[str], cams: dict[str, Camera
 # keypoint distance, the centre's fraction along it, and the head height (the blob's head end is the outer
 # face, the keypoint is mid-head).
 BOLT_SHAPE = {
-    "bolt_m16x50": {"lying": (0.0122, 0.0078), "leaning": (0.0106, 0.0567)},
-    "bolt_m24x70": {"lying": (0.0185, 0.0119), "leaning": (0.0162, 0.0802)},
+    "bolt_m16x50": {"lying": (0.0122, 0.0078), "leaning": (0.0106, 0.0567), "standing": (0.0049, 0.0599)},
+    "bolt_m24x70": {"lying": (0.0185, 0.0119), "leaning": (0.0162, 0.0802), "standing": (0.0074, 0.0849)},
     "bolt_m30x100": {"lying": (0.0236, 0.0149), "leaning": (0.0197, 0.1136), "standing": (0.0093, 0.1186)},
 }
+STANDING_CENTRE_Z = {"bolt_m16x50": 0.0299, "bolt_m24x70": 0.0424, "bolt_m30x100": 0.0593}  # labels (random set)
 BOLT_LEN = {"bolt_m16x50": 0.0550, "bolt_m24x70": 0.0775, "bolt_m30x100": 0.1093}
 BOLT_HEAD_H = {"bolt_m16x50": 0.010, "bolt_m24x70": 0.015, "bolt_m30x100": 0.0187}
 BOLT_CENTRE_FRAC = 0.455
@@ -705,10 +774,15 @@ def bolt_pose_3d(part: dict, cls: str, cams: dict[str, Camera]) -> dict | None:
     the length alone). Which blob end is the head may flip per view (the wider end is only a hint)."""
     shapes = BOLT_SHAPE.get(cls)
     views = [(v, f) for v, f in part["views"].items() if v in cams]
+    if any(not f.get("touch") for _, f in views):  # ends of a cut blob are not the bolt's ends
+        views = [(v, f) for v, f in views if not f.get("touch")]
+    if sum(v != "left" for v, _ in views) >= 2:  # blob ends are read best off the wrist + right pair; the low
+        views = [(v, f) for v, f in views if v != "left"]  # left view joins when one of them is missing
     if not shapes or not views:
         return None
     L = BOLT_LEN[cls]
     anchor = np.asarray(part["xyz"][:2], float) if "xyz" in part else None
+    height = part["h"] if "h" in part and not part.get("h_cut") else None
     best = None
     for pose, (zh, zt) in shapes.items():
         horiz = math.sqrt(max(L * L - (zt - zh) ** 2, 0.0))
@@ -740,6 +814,8 @@ def bolt_pose_3d(part: dict, cls: str, cams: dict[str, Camera]) -> dict | None:
             spread = float(np.mean(np.linalg.norm(hs[:, :2] - h[:2], axis=1) + np.linalg.norm(ts[:, :2] - t[:2], axis=1)))
             length_err = abs(float(np.linalg.norm(t[:2] - h[:2])) - horiz)
             cost = 2.0 * spread + length_err + sum(o[2] for o in combo)
+            if height is not None and (cls, pose) in HEIGHT_MODEL:  # how high it stands (left view) is the
+                cost += abs(height - HEIGHT_MODEL[(cls, pose)][0])  # clearest sign of lying / leaning / standing
             if anchor is not None:  # the bolt's centre must sit where the views' centroid rays meet
                 c_xy = h[:2] + BOLT_CENTRE_FRAC * (t[:2] - h[:2])
                 cost += max(0.0, float(np.linalg.norm(c_xy - anchor)) - 0.015)
@@ -806,7 +882,7 @@ def nut_pose_3d(part: dict, cls: str, cams: dict[str, Camera], left: list[dict] 
         return {"kit_id": cls, "state": "flat", "top": top, "axis": np.array([0.0, 0.0, 1.0]), "xy": xy}
     zc = PART_CENTRE_Z[cls]["on_edge"]
     meas = []
-    for v, f in [("left", fl), *[(v, f) for v, f in part["views"].items() if v in cams]]:
+    for v, f in [("left", fl), *[(v, f) for v, f in part["views"].items() if v in cams and v != "left"]]:
         if f.get("touch"):
             continue
         wv, pv = _perp_width(f, cams[v], xy, zc)
@@ -877,7 +953,8 @@ def refine_scene(scene, info: dict, max_dist: float = 0.05):
             centre = b["centre"]
         else:  # lying / standing: the estimator's centre (blob centroid at the pose height) is more precise
             centre = np.array(p.pos, float)
-            centre[2] = min(PART_CENTRE_Z[b["kit_id"]].get(b["state"], centre[2]), 1.0)
+            centre[2] = min(PART_CENTRE_Z[b["kit_id"]].get(b["state"], STANDING_CENTRE_Z.get(b["kit_id"], centre[2])
+                                                              if b["state"] == "standing" else centre[2]), 1.0)
         shift = centre - b["centre"]
         b = dict(b, head=b["head"] + shift, tip=b["tip"] + shift, centre=centre)
         p.pos = [float(x) for x in b["centre"]]
@@ -886,7 +963,8 @@ def refine_scene(scene, info: dict, max_dist: float = 0.05):
         p.keypoints = {**p.keypoints, "head": [float(x) for x in b["head"]], "tip": [float(x) for x in b["tip"]],
                        "centre": [float(x) for x in b["centre"]]}
     if "targets" in info:  # the classical goal reader's targets (every seat, tray, on, pose, order)
-        scene.targets = [{k: t[k] for k in ("kit_id", "seat", "on", "pose", "conf", "order") if k in t}
+        scene.targets = [{**{k: t[k] for k in ("kit_id", "seat", "on", "pose", "conf", "order") if k in t},
+                          **({"pos": [float(x) for x in t["point"][:2]]} if t.get("seat") == "table" else {})}
                          for t in info["targets"]]
     for n in info.get("nuts3d", []):
         cands = [p for p in scene.parts if p.kit_id == n["kit_id"]]
@@ -1018,32 +1096,53 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     targets = G.read_seats(G.seat_measures(imgs, gcams, seats, ex), seats)
     # Goal parts are the start parts that are no longer where they started (clutter and decoys stay put).
     goal_table = []
-    for v in gcams:
-        vex = gripper_mask(dilate=6) if v == "wrist" else ex[v]
-        goal_table += [f["xy"] for f in start_parts(imgs[v], gcams[v], exclude=vex, view=v)]
-    moved = set(G.moved_parts(parts, goal_table))
+    table_cams = dict(gcams)
+    if "left" in cams and "left" in goal_images:  # start parts only the left camera sees need it to tell if they moved
+        table_cams["left"] = cams["left"]
+    for v, tc in table_cams.items():
+        vex = gripper_mask(dilate=6) if v == "wrist" else robot_mask(tc, GOAL_Q)
+        goal_table += [f["xy"] for f in start_parts(goal_images[v], tc, exclude=vex, view=v)]
+    # (a blob that fits no kit class is never a goal part: sun stripes and reflections come and go between views)
+    moved = {i for i in G.moved_parts(parts, goal_table) if not parts[i].get("unexplained")}
     counts = G.instruction_kind_counts(instruction)
     forced: dict[int, str] = {}  # start part index -> kit id decided by the goal evidence
 
     def kind_classes(kind: str) -> list[str]:
         return [k for k in _ALL_CLASSES if k.startswith(kind)]
 
-    # 1. Seats name their part: a bore holds its own size's bolt, a pocket its nut (exact kit id); a washer over
-    #    a hole can be any washer. Each goes to the start part it explains best, parts that moved first.
-    reqs = [(t, kind_classes("washer") if t["kit_id"].startswith("washer") else [t["kit_id"]]) for t in targets]
-    if reqs and parts:
+    # 1. Every filled seat holds one of the parts that moved; which one, and so its kit id, comes from the start
+    #    parts' own evidence among the classes that physically fit the seat (any bolt that fits a bore, any nut
+    #    that fits a pocket: "the smaller nut in the largest pocket" is a legal task), with a small head start
+    #    for the seat's own size. Only parts that moved are candidates (when any moved).
+    cand = sorted(moved) if moved else list(range(len(parts)))
+    if targets and cand:
         from scipy.optimize import linear_sum_assignment
 
-        # A part that left its start place beats any part that stayed, whatever the size model says (the moved
-        # flag was right for every part of 24 hidden-style tasks); among them, the best fit.
-        cost = np.array([[-max(p["ll"][c] for c in allowed) - (MOVED_BONUS if i in moved else 0.0)
-                          for _, allowed in reqs] for i, p in enumerate(parts)])
-        for i, j in zip(*linear_sum_assignment(cost)):
-            t, allowed = reqs[j]
-            forced[int(i)] = max(allowed, key=lambda c: parts[i]["ll"][c])
-            t["kit_id"] = forced[int(i)]
-    # 2. The other parts that moved went to the tray (or onto a bolt): kinds the text names and the seats
-    #    haven't used up; the class that explains the start part (and, a little, the tray blob).
+        def scores(i, t):
+            own = G.SEAT_CLASS.get(t["seat"], "")
+            return {c: parts[i]["ll"][c] + (G.SEAT_PRIOR if c == own and not t.get("over") else 0.0)
+                    - (G.ODD_KIND_PENALTY if t["seat"] in G.HEX_AF and not c.startswith("nut") else 0.0)
+                    - (G.ODD_KIND_PENALTY if t.get("over") and not c.startswith("washer") else 0.0)
+                    + (TEXT_KIND_BONUS if c.split("_")[0] in counts else 0.0)
+                    for c in t["allowed"] if c in parts[i]["ll"]}
+
+        cost = np.array([[-max(scores(i, t).values()) for t in targets] for i in cand])
+        pairs = [(cand[a_], targets[j]) for a_, j in zip(*linear_sum_assignment(cost))]
+        # a part is only taken for a seat it can plausibly be in (else the seat's part was not seen at the start)
+        pairs = [(i, t) for i, t in pairs
+                 if max(scores(i, t).values()) >= max(parts[i]["ll"].values()) - SEAT_MAX_LOSS]
+        if pairs:  # one of each kit part per scene: the assigned parts get distinct classes
+            cmat = np.array([[-scores(i, t).get(c, -1e6) for c in _ALL_CLASSES] for i, t in pairs])
+            for r_, c_ in zip(*linear_sum_assignment(cmat)):
+                i, t = pairs[r_]
+                if _ALL_CLASSES[c_] in t["allowed"]:
+                    forced[int(i)] = t["kit_id"] = _ALL_CLASSES[c_]
+    for t in targets:  # a bolt through a part lying over the same bore: on = that part
+        if t.get("on") == "under":
+            t["on"] = next((o["kit_id"] for o in targets if o.get("over") and o["seat"] == t["seat"]), "")
+    # 2. The other parts that moved went to the tray, onto another part or elsewhere on the table. Their kit id:
+    #    the start part's own evidence, with a tie-break for the kinds the instruction names and the seats (and
+    #    the clearly identified stay-put parts) haven't used up.
     left = dict(counts)
     for c in forced.values():
         k = c.split("_")[0]
@@ -1057,6 +1156,7 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
             if left.get(k, 0) > 0 and p["ll"][best] - other >= 6.0:
                 left[k] -= 1
     kinds = {k for k, n in left.items() if n > 0} or set(counts)
+    bonus = {c: TEXT_KIND_BONUS for c in _ALL_CLASSES if c.split("_")[0] in kinds}
     rest = [i for i in sorted(moved) if i not in forced] if moved else [i for i in range(len(parts)) if i not in forced]
     items = {v: G.tray_items(imgs[v], gcams[v], fx, v, ex.get(v) | G.seat_block_mask(gcams[v], targets, ex[v].shape))
              for v in gcams}
@@ -1068,31 +1168,54 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
                 bx = _match_box(it["uv"], boxes)
                 if bx is not None and bx["conf"] >= 0.5:
                     votes[id(it)] = (bx["cls"], bx["conf"])
-    tray = G.read_tray(items, [parts[i] for i in rest], kinds, votes)
+    tray = G.read_tray(items, [parts[i] for i in rest], bonus, votes, taken=set(forced.values()))
     for t in tray:
         if t.get("pool_index") is not None:
             forced[rest[t["pool_index"]]] = t["kit_id"]
     targets += tray
-    if moved:  # moved parts no tray blob accounts for (hidden in the tray, or put on a bolt): still goal parts
-        for i in rest:
-            if i not in forced:
-                allowed = [c for c in _ALL_CLASSES if not kinds or c.split("_")[0] in kinds] or _ALL_CLASSES
-                forced[i] = max(allowed, key=lambda c: parts[i]["ll"][c])
+    unplaced = [i for i in rest if i not in forced] if moved else []
+    for i in unplaced:  # moved, but neither in a seat nor seen in the tray: still a goal part, class by evidence
+        free_cls = [c for c in _ALL_CLASSES if c not in forced.values()] or _ALL_CLASSES
+        forced[i] = max(free_cls, key=lambda c: parts[i]["ll"][c] + bonus.get(c, 0.0))
     pose = G.instruction_pose(instruction)
     for t in targets:
         if t["seat"] == "tray" and t["kit_id"].startswith("bolt") and pose:
             t["pose"] = pose
-    if G.washer_on_bolt_asked(instruction) and not any(t["kit_id"].startswith("washer") for t in targets):
-        def best(prefix, among):
+    # 3. Moved parts with no seat and no tray blob: they sit on another part or somewhere else on the table.
+    #    A new blob in the goal views (no start part there) is a table destination; a ring-shaped part (washer,
+    #    nut) with a bolt that stayed put went ON that bolt (the instruction breaks the tie when it says so).
+    cf, sf = math.cos(fx["yaw"]), math.sin(fx["yaw"])
+
+    def on_fixture(g) -> bool:
+        dx, dy = g[0] - fx["pos"][0], g[1] - fx["pos"][1]
+        return abs(cf * dx + sf * dy) < 0.14 and abs(-sf * dx + cf * dy) < 0.13
+
+    new_spots = [g for g in goal_table if not on_fixture(g)
+                 and all(float(np.linalg.norm(np.asarray(p["xy"]) - g)) > 0.03 for p in parts)]
+    stay_bolts = [i for i in range(len(parts)) if i not in moved and i not in forced
+                  and max(parts[i]["ll"], key=parts[i]["ll"].get).startswith("bolt")]
+    for i in unplaced:
+        cls = forced[i]
+        ring_part = cls.split("_")[0] in ("washer", "nut")
+        if ring_part and stay_bolts and (G.washer_on_bolt_asked(instruction) or not new_spots):
+            j = min(stay_bolts, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - parts[i]["xy"])))
+            bolt_cls = max((c for c in _ALL_CLASSES if c.startswith("bolt")), key=lambda c: parts[j]["ll"][c])
+            targets.append({"kit_id": cls, "seat": "", "on": bolt_cls, "pose": "", "conf": 0.7})
+        elif new_spots:
+            g = min(new_spots, key=lambda g: float(np.linalg.norm(g - np.asarray(parts[i]["xy"]))))
+            new_spots = [x for x in new_spots if x is not g]
+            targets.append({"kit_id": cls, "seat": "table", "on": "", "pose": "", "conf": 0.6,
+                            "point": np.r_[g, 0.0]})
+    if not moved and G.washer_on_bolt_asked(instruction) and not any(t["kit_id"].startswith("washer") for t in targets):
+        def best(prefix):  # no goal evidence at all (e.g. no goal views): the instruction alone
             c = kind_classes(prefix)
-            return max(c, key=lambda k: max((_softmax_score(parts[i]["ll"], k) for i in among), default=0.0))
-        washers = [i for i in (sorted(moved) or range(len(parts)))]
-        targets.append({"kit_id": best("washer", washers), "seat": "", "on": best("bolt", range(len(parts))),
-                        "pose": "", "conf": 0.7})
+            return max(c, key=lambda k: max((_softmax_score(p["ll"], k) for p in parts), default=0.0))
+        targets.append({"kit_id": best("washer"), "seat": "", "on": best("bolt"), "pose": "", "conf": 0.5})
     return G.order_targets(targets, instruction), forced, moved
 
 
-MOVED_BONUS = 1000.0  # a part that left its start place comes first when a seat's part is looked for (see above)
+SEAT_MAX_LOSS = 25.0  # a part may lose this much log-likelihood, at most, by taking a seat's class
+TEXT_KIND_BONUS = 8.0  # tie-break (log-likelihood) for a moved part's classes of the kinds the instruction names
 
 
 PROMOTE_MAX_LOSS = 6.0
@@ -1110,19 +1233,30 @@ def label_parts(parts: list[dict], forced: dict[int, str], instruction: str = ""
     are relabelled to their best class of that kind (a leaning bolt read as a nut when the text names a bolt)."""
     from . import classical_goals as G
 
-    labels = []
+    labels: list[str | None] = [forced.get(i) for i in range(len(parts))]
+    adj = {}
     for i, p in enumerate(parts):
         if i in forced:
-            labels.append(forced[i])
             continue
         ll = p["ll"]
         if moved and i not in moved and STAYED_PENALTY:
-            # ... and a stayed blob that fits no class at all (a merged or cut blob) is never a goal-kit part:
-            # a phantom "bolt_m30x100" would become "the larger bolt" of the instruction
-            unexplained = max(p["ll"].values()) < OUTLIER_LL * len(p["views"])
-            pen = 1e6 if unexplained else STAYED_PENALTY
-            ll = {c: v - (pen if c in GOAL_KITS else 0.0) for c, v in ll.items()}
-        labels.append(max(ll, key=ll.get))
+            ll = {c: v - (STAYED_PENALTY if c in GOAL_KITS else 0.0) for c, v in ll.items()}
+        if p.get("unexplained"):  # never a goal-kit part: a phantom "bolt_m30x100" would become "the larger bolt"
+            ll = {c: v - (1e6 if c in GOAL_KITS else 0.0) for c, v in ll.items()}
+        adj[i] = ll
+    # The kit has ONE of each part (no scene of 1365 has a kit id twice): the parts that fit some class share
+    # the classes one-to-one (Hungarian); blobs that fit nothing (fragments, merged blobs) just take their best.
+    clean = [i for i in adj if not parts[i].get("unexplained")]
+    free_cls = [c for c in _ALL_CLASSES if c not in forced.values()]
+    if clean and free_cls:
+        from scipy.optimize import linear_sum_assignment
+
+        cost = np.array([[-adj[i][c] for c in free_cls] for i in clean])
+        for r_, c_ in zip(*linear_sum_assignment(cost)):
+            labels[clean[r_]] = free_cls[c_]
+    for i in adj:
+        if labels[i] is None:
+            labels[i] = max(adj[i], key=adj[i].get)
     for kind, need in G.instruction_kind_counts(instruction).items():
         have = sum(lab.split("_")[0] == kind for lab in labels)
         classes = [c for c in _ALL_CLASSES if c.startswith(kind)]
@@ -1136,7 +1270,8 @@ def label_parts(parts: list[dict], forced: dict[int, str], instruction: str = ""
             i = min(free, key=loss)
             if moved is not None and loss(i) > PROMOTE_MAX_LOSS:
                 break
-            labels[i] = max(classes, key=lambda c: parts[i]["ll"][c])
+            unused = [c for c in classes if c not in labels] or classes
+            labels[i] = max(unused, key=lambda c: parts[i]["ll"][c])
             forced = {**forced, i: labels[i]}
             have += 1
     return labels
@@ -1146,7 +1281,7 @@ def label_parts(parts: list[dict], forced: dict[int, str], instruction: str = ""
 
 
 def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | None, joint_pos,
-           side_cams: dict[str, Camera] | None = None, part_views: tuple[str, ...] = ("wrist", "right"),
+           side_cams: dict[str, Camera] | None = None, part_views: tuple[str, ...] = ("wrist", "right", "left"),
            box_detector=None, instruction: str = "") -> tuple[dict[str, list[tuple]], dict[str, list[tuple]], dict]:
     """images / goal_images: view -> HxWx3 RGB (float 0..1 or uint8). Returns (dets, gdets, info) in the
     keypoint network's format for estimator.scene_from_detections.
@@ -1185,15 +1320,16 @@ def detect(images: dict[str, np.ndarray], goal_images: dict[str, np.ndarray] | N
             ex = gripper_mask(dilate=6) if v == "wrist" else robot_mask(cams[v], joint_pos)
             views[v] = start_parts(images[v], cams[v], exclude=ex, view=v)
     parts = fuse_parts(views, cams)
-    left_blobs: list[dict] | None = None
-    if "left" in images and fx is not None and "left" in side_cams and parts:
+    left_blobs: list[dict] | None = views.get("left")
+    if left_blobs is None and "left" in images and fx is not None and "left" in side_cams and parts:
         cal = calibrate_side(images["left"], side_cams["left"], fx)
         if cal is not None and cal[1] < 0.35:
             cams["left"] = cal[0]
             left_blobs = start_parts(images["left"], cams["left"], exclude=robot_mask(cams["left"], joint_pos),
                                      view="left")
-            measure_heights(parts, left_blobs, cams["left"])
-            add_height_votes(parts)
+    if left_blobs is not None and "left" in cams:
+        measure_heights(parts, left_blobs, cams["left"])
+        add_height_votes(parts)
     boxes_by_view: dict[str, list[dict]] = {}
     if box_detector is not None:
         boxes_by_view = {v: box_detector.detect(images[v]) for v in views}

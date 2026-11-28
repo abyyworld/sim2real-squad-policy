@@ -81,13 +81,15 @@ def seat_measures(goal_images: dict[str, np.ndarray], cams: dict[str, Camera], s
             if seat in BORE_R:
                 centre, fin = disc(cam, np.r_[p[:2], p[2] + 0.010], 0.6 * BORE_R[seat], g.shape)
                 rng, fin2 = ring(cam, np.r_[p[:2], p[2] + 0.001], *WASHER_RING, g.shape)
+                midm, fin3 = ring(cam, np.r_[p[:2], p[2] + 0.001], BORE_R[seat] + 0.003, 0.0175, g.shape)
             elif seat in HEX_AF:
                 centre, fin = disc(cam, np.r_[p[:2], p[2] + 0.006], 0.3 * HEX_AF[seat], g.shape)
                 rng, fin2 = None, 0.0
+                midm, fin3 = None, 0.0
             else:
                 continue
             m = {}
-            for name, mask, f in (("centre", centre, fin), ("ring", rng, fin2)):
+            for name, mask, f in (("centre", centre, fin), ("ring", rng, fin2), ("mid", midm, fin3)):
                 if mask is None or not mask.any():
                     continue
                 visible = mask & ~ex if ex is not None else mask
@@ -161,25 +163,57 @@ def order_targets(targets: list[dict], instruction: str = "") -> list[dict]:
     return out
 
 
+# What physically fits a seat (engine fixture spec + kit manifest, metres): a bolt goes into any bore at least
+# as wide as its shank, a nut (or a bolt's head, or a washer) into any pocket at least as wide across flats.
+BORE_DIA = {"bore_m16": 0.020, "bore_m24": 0.028, "bore_m30": 0.035}
+BOLT_SHANK = {"bolt_m16x50": 0.016, "bolt_m24x70": 0.024, "bolt_m30x100": 0.030}
+BOLT_HEAD_AF = {"bolt_m16x50": 0.024, "bolt_m24x70": 0.036, "bolt_m30x100": 0.046}
+NUT_AF = {"nut_m12": 0.018, "nut_m16": 0.024, "nut_m20": 0.030, "nut_m24": 0.036, "nut_m30": 0.046, "nut_m36": 0.055}
+WASHER_OD = {"washer_m12": 0.024, "washer_m16": 0.030, "washer_m20": 0.037, "washer_m33": 0.060}
+import os as _os
+
+# log-likelihood head start of a seat's own size ("its hole", "its pocket": 46 of 48 seat goals of the random
+# task set v1), and handicap of an unusual kind in a pocket (a bolt head-down or a washer instead of a nut)
+SEAT_PRIOR = float(_os.environ.get("RC_SEAT_PRIOR", "8.0"))
+ODD_KIND_PENALTY = float(_os.environ.get("RC_ODD_KIND", "8.0"))
+
+
+def seat_fits(seat: str, over: bool = False) -> list[str]:
+    """Kit classes that can end in this seat: IN it (bolt in a bore; nut, bolt head-down or washer in a pocket),
+    or lying OVER a bore's mouth (over=True: washers and nuts)."""
+    if seat in BORE_DIA:
+        if over:
+            return list(WASHER_OD) + list(NUT_AF)
+        return [c for c, d in BOLT_SHANK.items() if d <= BORE_DIA[seat] + 1e-6]
+    af = HEX_AF[seat]
+    return ([c for c, x in NUT_AF.items() if x < af] + [c for c, x in BOLT_HEAD_AF.items() if x < af]
+            + [c for c, x in WASHER_OD.items() if x < af])
+
+
 def read_seats(measures: dict[str, dict[str, dict]], seats: dict[str, np.ndarray]) -> list[dict]:
-    """Every occupied bore / pocket -> targets. Thresholds from new-engine goal renders (24 tasks): bolt head
-    or nut on the mouth centre ~1.0 (empty 0); a washer's ring 0.8-0.99 (a bolt head reaches 0.36 at most)."""
+    """Every occupied bore / pocket -> targets, with the classes that can be there ("allowed": whatever
+    physically fits; which one it is comes from the start part that moved there) and the seat's own size as
+    the default kit_id. Thresholds from new-engine goal renders: a bolt head or nut on the mouth centre ~1.0
+    (empty 0); a part lying over a bore (washer, nut) leaves the centre dark and covers the ring around it
+    (washer M33: 0.8-0.99; a bolt head reaches 0.36 at most)."""
     out = []
     for seat, pv in measures.items():
-        centre, rng = _combine(pv, "centre"), _combine(pv, "ring")
+        centre, rng, mid = _combine(pv, "centre"), _combine(pv, "ring"), _combine(pv, "mid")
         if seat in HEX_AF:
             if centre > 0.2:
-                out.append({"kit_id": SEAT_CLASS[seat], "seat": seat, "on": "", "pose": "",
+                out.append({"kit_id": SEAT_CLASS[seat], "seat": seat, "on": "", "pose": "", "allowed": seat_fits(seat),
                             "conf": min(1.0, 0.5 + centre), "point": seats[seat]})
             continue
-        washer = np.isfinite(rng) and rng > 0.6
         bolt = np.isfinite(centre) and centre > 0.6
-        if washer:
-            out.append({"kit_id": "washer_m33", "seat": seat, "on": "", "pose": "", "conf": min(1.0, 0.5 + rng),
-                        "point": seats[seat]})
+        over = (np.isfinite(rng) and rng > 0.6) or (not bolt and np.isfinite(mid) and mid > 0.5)
+        if over:
+            big = np.isfinite(rng) and rng > 0.6
+            out.append({"kit_id": "washer_m33" if big else "washer_m20", "seat": seat, "on": "", "pose": "",
+                        "allowed": seat_fits(seat, over=True), "over": True,
+                        "conf": min(1.0, 0.5 + (rng if big else mid)), "point": seats[seat]})
         if bolt:
-            out.append({"kit_id": SEAT_CLASS[seat], "seat": seat, "on": "washer_m33" if washer else "", "pose": "",
-                        "conf": min(1.0, 0.5 + centre), "point": seats[seat]})
+            out.append({"kit_id": SEAT_CLASS[seat], "seat": seat, "on": "under" if over else "", "pose": "",
+                        "allowed": seat_fits(seat), "conf": min(1.0, 0.5 + centre), "point": seats[seat]})
     return out
 
 
@@ -287,11 +321,12 @@ def moved_parts(parts: list[dict], goal_xy: list[np.ndarray], max_dist: float = 
             if not any(float(np.linalg.norm(np.asarray(p["xy"]) - g)) < max_dist for g in goal_xy)]
 
 
-def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], kinds: set[str] | None = None,
-              box_votes: dict | None = None, max_dist: float = 0.05) -> list[dict]:
+def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], bonus: dict[str, float] | None = None,
+              box_votes: dict | None = None, max_dist: float = 0.05, taken: set | None = None) -> list[dict]:
     """Tray targets: tray blobs of the goal views merged by position, each matched to a different start part
     of `pool` (the parts that moved; Hungarian), with the class that best explains both the tray blob and
-    that start part, among the kinds the instruction names. box_votes: optional {id(item): (cls, conf)}."""
+    that start part; `bonus` (class -> log-likelihood) carries the instruction's tie-break for the kinds it
+    names. box_votes: optional {id(item): (cls, conf)}."""
     from scipy.optimize import linear_sum_assignment
 
     # The wrist looks straight down and keeps tray parts apart; in the oblique side views neighbours merge
@@ -323,15 +358,16 @@ def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], kinds: set
             if vote and vote[0] in m["ll"]:
                 m["ll"][vote[0]] += 30.0 * vote[1]
     classes = sorted({c for m in merged for c in m["ll"]})
-    allowed = [c for c in classes if not kinds or c.split("_")[0] in kinds] or classes
+    allowed = [c for c in classes if not taken or c not in taken] or classes  # one of each kit part per scene
+    bonus = bonus or {}
 
     def joint(m, part):  # best class for (tray blob, start part) and its score
         def score(c):
             # A part in the tray looks different (cyan around it, often cut by the image edge or a wall), so
             # its own appearance counts a quarter; what the moved start part is counts in full.
             if part is None:
-                return m["ll"].get(c, -1e3) - (0.0 if c in m["cands"] else 20.0)
-            return (0.25 * max(m["ll"].get(c, -1e3), -100.0) + part["ll"].get(c, -1e3)
+                return m["ll"].get(c, -1e3) - (0.0 if c in m["cands"] else 20.0) + bonus.get(c, 0.0)
+            return (0.25 * max(m["ll"].get(c, -1e3), -100.0) + part["ll"].get(c, -1e3) + bonus.get(c, 0.0)
                     - (0.0 if c in m["cands"] else 20.0))  # cands: a ring is a washer, length is a lower bound
         c = max(allowed, key=score)
         return c, score(c)
@@ -341,8 +377,11 @@ def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], kinds: set
     if pool:
         cost = np.array([[-joint(m, p)[1] for p in pool] for m in merged])
         rows, cols = linear_sum_assignment(cost)
-        pick = {i: joint(merged[i], pool[j])[0] for i, j in zip(rows, cols)}
-        which = {i: int(j) for i, j in zip(rows, cols)}
+        which = {int(i): int(j) for i, j in zip(rows, cols)}
+        for i in sorted(which, key=lambda i: cost[i, which[i]]):  # surest pair first; classes used once
+            pick[i] = joint(merged[i], pool[which[i]])[0]
+            if len(allowed) > 1:
+                allowed = [c for c in allowed if c != pick[i]]
     out = []
     for i, m in enumerate(merged):
         if pool and i not in pick:

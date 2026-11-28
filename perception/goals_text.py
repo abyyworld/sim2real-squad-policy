@@ -62,8 +62,9 @@ TRAY_XY = (0.594, 0.083)  # nominal tray centre, robot base frame (the robot is 
 _TRAY_NOW = [TRAY_XY]  # the tray centre for this call (goals_from_text(tray_xy=...)); the nominal one otherwise
 NEAR_MARGIN = 0.02  # "nearer the tray": the two distances must differ by more than this, else unsure
 
-_SMALL = {"smaller", "smallest", "shorter", "shortest", "small", "little", "short", "tiny"}
-_LARGE = {"larger", "largest", "bigger", "biggest", "longer", "longest", "big", "large", "long"}
+_SMALL = {"smaller", "smallest", "shorter", "shortest", "small", "little", "short", "tiny", "thinner", "narrower"}
+_LARGE = {"larger", "largest", "bigger", "biggest", "longer", "longest", "big", "large", "long",
+          "thicker", "fatter", "wider"}
 _MIDDLE = {"middle-sized", "middle", "medium-sized", "medium", "mid-sized", "mid", "midsized", "second-largest",
            "second-smallest"}
 _SUPER = {"smallest", "shortest", "largest", "biggest", "longest"}
@@ -85,6 +86,8 @@ _SEAT_W = rf"(?:hex |hexagonal )?(?:{_HOLE_W}|{_POCKET_W})"
 # matches the bolt", "on the bolt") are matched before plain subjects, so that part is not taken as a subject.
 _TOKENS = [
     ("BREAK", r"[.;]"),
+    ("SIZED_HOLE", rf"\b{_HOLE_W} (?:(?:that|which) is )?sized (?:for|to fit) (?:the |a )?"
+                   rf"(?:(?P<bolt_qual>{_SIZEW}|#\d\d) )?(?:bolt\b|(?:one )?of the (?:two|three) bolts\b)"),
     ("SEAT_OF", rf"{_SEAT_W} (?:that (?:matches|fits)|for|of|matching) (?P<so1>(?:the )(?:(?:{_ADJ}) )*(?:bolt|nut))\b(?:'s size)?"
                 rf"|(?P<so2>(?:the )?(?:(?:{_ADJ}) )*(?:bolt|nut))'s (?:matching |own )?{_SEAT_W}"),
     ("SEAT_SIZE", rf"#(?P<ss>\d\d) {_SEAT_W}"),
@@ -134,7 +137,10 @@ _PRE = [(r"[’`]", "'"), (r"\bit's head\b", "its head"), (r"\bin to\b", "into")
         (r"\b(?:hex(?:agonal)? )?(?:socket|recess|slot|cavity|cut-?out)s?\b", "hex pocket"),
         (r"\bhexagonal\b", "hex"),
         (r"\b(?:opening|bore|aperture|through-hole)(s?)\b", r"hole\1"),
-        (r"\b(?:cap )?screw(s?)\b", r"bolt\1")]
+        (r"\b(?:cap )?screw(s?)\b", r"bolt\1"),
+        # Resolve this relative clause before negation stripping removes the destination.
+        (r"\b(bolt|nut|washer|one) (?:that|which) is neither (?:the )?(?:largest nor (?:the )?smallest|"
+         r"smallest nor (?:the )?largest)\b", r"middle \1")]
 
 
 def _one_edit(a: str, b: str) -> bool:
@@ -211,6 +217,8 @@ def _strip_negations(text: str) -> str:
 
 def _kit(parts: list[Part], kind: str) -> list[Part]:
     cands = [p for p in parts if p.kind == kind]
+    if any(p.size is None or p.size <= 0 for p in cands):
+        raise _Unsure
     main = [p for p in cands if p.size >= _KIT_MIN[kind]]
     return main or cands
 
@@ -250,12 +258,17 @@ def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None = N
     if qual:
         ranked = sorted(cands, key=lambda p: p.size)
         if qual in _MIDDLE:
-            if len(ranked) == 2 or (qual.startswith("second") and len(ranked) != 3):
+            if len(ranked) != 3 or len({p.size for p in ranked}) != 3:
                 raise _Unsure
-            if len(ranked) > 3:
-                _AMBIG.add(ranked[len(ranked) // 2].pid)
-            return [ranked[len(ranked) // 2]]
+            return [ranked[1]]
         pick = ranked[0] if qual in _SMALL else ranked[-1]
+        if len(ranked) == 1 and qual.endswith("er"):
+            # A smaller clutter washer can still supply the comparison for "the larger washer".
+            sizes = [p.size for p in parts if p.kind == kind]
+            if (qual in _SMALL and pick.size >= max(sizes)) or (qual in _LARGE and pick.size <= min(sizes)):
+                raise _Unsure
+        if sum(p.size == pick.size for p in ranked) > 1:
+            raise _Unsure
         if len(ranked) > 2 and qual not in _SUPER:  # "the smaller" of more than two: ask the goal views
             _AMBIG.add(pick.pid)
         return [pick]
@@ -350,12 +363,13 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
             if seat.startswith("hex"):
                 if p.kind != "nut":
                     return None
-                if _pocket(p.size) != seat:
-                    raise _Unsure  # "the M24 nut in the largest pocket": the text contradicts itself
+                if p.size not in (12, 16, 20, *POCKET_SIZES) or p.size > int(seat.removeprefix("hex_m")):
+                    raise _Unsure  # a smaller nut fits a larger pocket, but the reverse jams
                 return Goal(p.pid, seat)
             if p.kind == "nut":
                 return None
-            if p.kind == "bolt" and _hole(p.size) != seat:
+            # The M24 bolt also fits the M30 bore. The M16 head falls through a larger bore.
+            if p.kind == "bolt" and seat != f"bore_m{p.size}" and (p.size, seat) != (24, "bore_m30"):
                 raise _Unsure
             return Goal(p.pid, seat)
         return fn
@@ -452,7 +466,20 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
                     goals[p.pid] = Goal(p.pid, "tray", "standing", goals[p.pid].on)
             continue
         fn, named = None, False
-        if kind in ("SEAT_RANK", "SEAT_SIZE"):
+        if kind == "SIZED_HOLE":
+            # Resolve the bore size without passing the reference bolt to subject().
+            qual = m.group("bolt_qual")
+            bolts = _kit(parts, "bolt")
+            if qual and not qual.startswith("#") and len(bolts) < 2:
+                raise _Unsure
+            owners = _pick(parts, "bolt", [qual] if qual else [])
+            if not owners or owners[0].pid in _AMBIG:
+                raise _Unsure
+            size = owners[0].size
+            if size not in HOLE_SIZES or sum(b.size == size for b in bolts) != 1:
+                raise _Unsure
+            fn, named = fixed_seat(_hole(size)), True
+        elif kind in ("SEAT_RANK", "SEAT_SIZE"):
             hole = bool(re.search(_HOLE_W, m.group(0)))
             sizes = HOLE_SIZES if hole else POCKET_SIZES
             if kind == "SEAT_SIZE":
@@ -501,6 +528,10 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
                 refs[o.kind] = o
                 seat = _hole(o.size) if hole else _pocket(o.size)
                 fn = lambda p, seat=seat, o=o: Goal(p.pid, seat) if (p.kind == "washer" and hole) or p is o else None
+                if pending and quals:
+                    if o.pid in _AMBIG:
+                        raise _Unsure
+                    fn = fixed_seat(seat)  # "the middle nut in the pocket that fits the largest nut"
                 if " for " in m.group(0) and not pending and not any(fn(p) for p in targets):
                     targets = [o]  # "matching hole for the bolt": the owner itself goes there
                     where[o.pid] = pos

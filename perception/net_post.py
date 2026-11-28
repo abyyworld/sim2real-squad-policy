@@ -72,6 +72,50 @@ def _side_support(cls: str, xyz: np.ndarray, views: list[str], cams: dict, dets:
     return total
 
 
+WASHER_DIMS = {"washer_m12": (0.024, 0.013, 0.0025), "washer_m16": (0.030, 0.017, 0.003),
+               "washer_m20": (0.037, 0.021, 0.003), "washer_m33": (0.060, 0.034, 0.005)}  # outer, inner diameter, thickness
+
+
+def face_gaps(xyz, dets: dict[str, list[tuple]], cams: dict, reach_m: float = 0.045) -> list[dict]:
+    """Raw evidence for "ring or hexagon": how far apart the network puts the two FACE centres of the nut or
+    washer at world point xyz, in every view that shows both.
+
+    A washer's outer diameter is the width across flats of a nut one or two sizes up (washer M12 24 mm = nut M16,
+    M16 30 = nut M20, M20 37 ~ nut M24 36, M33 60 ~ nut M36 55), so from above the footprints match and the label
+    flips between the families; the thickness never does (washers 2.5-5 mm, nuts 10.8-31 mm). face_a and face_b
+    are one thickness apart along the part's axis. Per view: {view, cls (whose face channels were used: the pair
+    with the strongest weaker peak within reach_m of the projected centre), px (their distance in the image),
+    v_px_mm (pixels per mm of HEIGHT at that spot: the gap of a FLAT part of thickness t is t * v_px_mm),
+    h_px_mm (pixels per mm along the table: an on-edge nut's faces), score}."""
+    c = np.asarray(xyz, float)
+    out = []
+    for view, d in dets.items():
+        cam = cams.get(view)
+        if cam is None:
+            continue
+        pts = np.stack([c, c + [0, 0, 0.005], c - [0, 0, 0.005], c + [0.01, 0, 0], c + [0, 0.01, 0]])
+        uv, ok = cam.project(pts)
+        if not ok.all():
+            continue
+        v_px = float(np.linalg.norm(uv[1] - uv[2])) / 10.0
+        h_px = 0.5 * float(np.linalg.norm(uv[3] - uv[0]) + np.linalg.norm(uv[4] - uv[0])) / 10.0
+        reach = max(1000.0 * reach_m * max(h_px, v_px), 10.0)
+        faces: dict[str, dict[str, tuple]] = {}
+        for ch, u, w, sc in d:
+            cls, name = CHANNELS[ch]
+            if name in ("face_a", "face_b") and cls.split("_")[0] in ("nut", "washer"):
+                dist = float(np.hypot(u - uv[0, 0], w - uv[0, 1]))
+                if dist <= reach and (name not in faces.setdefault(cls, {}) or dist < faces[cls][name][3]):
+                    faces[cls][name] = (u, w, sc, dist)
+        pairs = [(min(f["face_a"][2], f["face_b"][2]), cls, f) for cls, f in faces.items() if len(f) == 2]
+        if not pairs:
+            continue
+        sc, cls, f = max(pairs, key=lambda x: x[0])
+        out.append({"view": view, "cls": cls, "px": round(float(np.hypot(f["face_a"][0] - f["face_b"][0], f["face_a"][1] - f["face_b"][1])), 2),
+                    "v_px_mm": round(v_px, 4), "h_px_mm": round(h_px, 4), "score": round(float(sc), 3)})
+    return out
+
+
 def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current: str, mode: str = "safe",
                    fit_m: float = 0.011, side_px: float = 12.0, reach_px: float = 150.0) -> tuple[str, tuple, tuple] | None:
     """A bolt's kit id from its MEASURED length, when the measurement contradicts the network's class.

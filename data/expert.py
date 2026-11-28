@@ -156,6 +156,11 @@ class ExpertParams:
     approach_dz: float = APPROACH_DZ  # m above a grasp where the descent starts
     release_pocket: float = 0.004  # m between a nut's bottom and the pocket's top face at release
     release_hole: tuple = (0.006, 0.014, 0.022, 0.03, 0.04)  # m above seated, lowest clear one wins
+    # "low": the release_hole heights. "entry": let go with the tip 4 mm into the bore's chamfer and let gravity and
+    # the 45 deg cone guide it in (a bolt held at its head can't move sideways: it jams on the chamfer and pivots in
+    # the fingers). "auto": the low releases under 2 cm when one is clear, else the entry release. "size": entry for
+    # bolts 60 mm long or more (they jam), auto for shorter ones (a low release seats them more precisely).
+    hole_release: str = "size"
     release_standing: tuple = (0.004, 0.01, 0.018, 0.026, 0.034)  # m, standing bolt in the tray
     table_clear: float = 0.0015  # m: grasp descents stop with the open pads this far above the table (< 0: off)
 
@@ -1177,7 +1182,7 @@ class Expert:
             base = self._quat_mat(quat)
             targets = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)]
             try:
-                yield from self.place_pose(name, pos, targets, release_dz=list(self.p.release_hole),
+                yield from self.place_pose(name, pos, targets, release_dz=self._hole_release_dz(goal, pos),
                                            open_width=part.across_flats)
                 return
             except RuntimeError:
@@ -1186,6 +1191,19 @@ class Expert:
                 # It sits in the hand at an angle no hole placement can use: set it down flat and regrasp.
                 yield from self.set_down_flat(name)
                 yield from self.rest(name)
+
+    def _hole_release_dz(self, goal, seated_pos: np.ndarray) -> list[float]:
+        """Release heights above the seated pose for a bolt into a bore (see ExpertParams.hole_release)."""
+        low = list(self.p.release_hole)
+        if self.p.hole_release == "low":
+            return low
+        part = self.scene.part_spec(goal.part)
+        top = self.scene.seat(goal.seat).top_z + (self.scene.part_spec(goal.on).thickness if goal.on else 0.0)
+        tip_seated = float(seated_pos[2]) + float(part.tip_x)  # head up: body +x is the axis, the tip at tip_x < 0
+        entry = top - 0.004 - tip_seated
+        if self.p.hole_release == "entry" or (self.p.hole_release == "size" and part.length >= 0.06):
+            return [entry]
+        return [d for d in low if d < 0.02] + [entry]
 
     def set_down_flat(self, name: str) -> Iterator[dict]:
         """Lay the held bolt flat on the table at a free spot, any heading."""
