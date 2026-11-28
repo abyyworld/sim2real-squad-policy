@@ -62,6 +62,7 @@ MAX_DELTA = 0.049
 TRACK_GUARD = 0.15  # rad of lag between our commanded target and the measured joints
 REBASE_AFTER = 20  # consecutive guard holds before re-basing the target on the measured joints
 MAX_SESSIONS = 8
+MODES = ("estimate", "oracle", "smolvla", "hold")
 
 
 def _log(msg: str) -> None:
@@ -232,9 +233,18 @@ class Sim2RealPolicy(Policy):
     def load(self) -> None:
         cfg = weights_dir() / "policy.json"
         if cfg.is_file():
-            self.config = json.loads(cfg.read_text())
+            try:
+                self.config = json.loads(cfg.read_text())
+                if not isinstance(self.config, dict):
+                    raise ValueError("not a JSON object")
+            except Exception as exc:  # a broken settings file must not leave the arm holding
+                _log(f"!!! {cfg} is unreadable ({exc!r}); IGNORING IT, defaults apply !!!")
+                self.config = {}
         self.mode = (os.environ.get("RC_MODE") or self.config.get("mode") or sources.detect_mode(weights_dir())
                      or "estimate")
+        if self.mode not in MODES:
+            _log(f"!!! unknown mode {self.mode!r} (known: {', '.join(MODES)}); USING estimate !!!")
+            self.mode = "estimate"
         global WAIT_S
         if not os.environ.get("RC_WAIT_MS") and self.config.get("wait_ms") is not None:
             try:
@@ -243,6 +253,14 @@ class Sim2RealPolicy(Policy):
                 _log(f"policy.json wait_ms {self.config['wait_ms']!r} is not a number; keeping {1e3 * WAIT_S:.0f} ms")
         _log(f"mode {self.mode}, chunk {CHUNK}, wait {1e3 * WAIT_S:.0f} ms, weights {weights_dir()}")
         sources.prepare(self.mode, self.config, weights_dir())
+        if self.mode == "smolvla" and not sources._VLA:  # the checkpoint did not load: a VLA that holds scores 0
+            _log("!!! MODE FALLBACK: smolvla did not load; USING estimate with the classical detector !!!")
+            self.mode = "estimate"
+            sources.prepare(self.mode, self.config, weights_dir())
+        if self.mode == "hold":
+            _log("!!! mode hold: THE ARM WILL NOT MOVE (pipeline test only) !!!")
+        sources.warm_up(self.mode, self.config)
+        _log(f"LIVE: mode {self.mode}" + (f", detector {sources.live()}" if self.mode == "estimate" else ""))
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -261,7 +279,10 @@ class Sim2RealPolicy(Policy):
             return reply
         except Exception as exc:  # never an HTTP 500: that ends the repetition as a team failure
             _log(f"{episode_id} step {step}: act failed ({exc!r}); holding")
-            grip = float(obs.get("proprio", {}).get("gripper", 1.0))
+            known = self.sessions.get(episode_id)
+            if known is not None:  # the gripper command we last sent: a held part stays squeezed
+                return _hold(known.grip)
+            grip = float(obs.get("proprio", {}).get("gripper", 1.0))  # no session yet: nothing is held
             return _hold(max(0.0, min(1.0, grip)))
 
     def _session(self, episode_id: str, obs: dict[str, Any]) -> Session:
@@ -276,3 +297,35 @@ class Sim2RealPolicy(Policy):
                     del self.sessions[old.episode_id]
                 s = self.sessions[episode_id] = Session(episode_id, obs, self.mode, self.config)
             return s
+
+
+# ---------------------------------------------------------------------------------------- engine twin
+# Appended by perception/build_twin.py (task 18): every observation handed to a closed-loop planner says how
+# many planner actions the arm had applied when it was taken (holds are steps the planner never produced).
+_reply_before_stamp = Session.reply
+
+
+def _reply_stamped(self, step, joint_pos, obs=None):
+    if obs is not None and "_applied" not in obs:
+        obs["_applied"] = self.sent
+    return _reply_before_stamp(self, step, joint_pos, obs)
+
+
+Session.reply = _reply_stamped
+
+# How long /act may wait for the planner (RC_WAIT_MS) can also come from /weights/policy.json ("wait_ms"): the
+# judged sim is lockstep, so a long wait costs no steps (only /act budget) and replaces the hold steps that
+# land in the middle of a planned move; the real arm needs the short default (replies under 100 ms).
+_load_before_twin = Sim2RealPolicy.load
+
+
+def _load_with_wait(self) -> None:
+    global WAIT_S
+    _load_before_twin(self)
+    ms = os.environ.get("RC_WAIT_MS") or self.config.get("wait_ms")
+    if ms:
+        WAIT_S = float(ms) / 1000.0
+        _log(f"/act waits up to {1e3 * WAIT_S:.0f} ms for the planner")
+
+
+Sim2RealPolicy.load = _load_with_wait

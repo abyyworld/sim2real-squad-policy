@@ -72,7 +72,9 @@ class MotionParams:
     joint_accel: float = 12.0  # rad/s^2 per joint
     blend: float = 0.05  # m corner blend length each side
     descend_speed: float = 0.08  # m/s final approach (contact-checked segments)
-    gentle_speed: float = 0.15  # m/s the expert's slow lines (first cm of a lift, final cm of a placement)
+    # m/s the expert's slow lines (first cm of a lift, final cm of a placement). The expert's own 0.08: at 0.15 a
+    # bolt meets a hole that is 1-2 mm off (perception) too fast for the chamfer to guide it in (judged path, M4).
+    gentle_speed: float = 0.08
     medium_speed: float = 0.35  # m/s the expert's medium lines (approach to 3 cm, pre-place lines)
     transit_z: float = 0.28  # m palm height for transfers (sets ExpertParams.transit_z, 0.34 there); raised per plan if the forecast hits
     lift_split: bool = False  # re-measure the held part after the gentle start of the lift and blend the rest of it into the transfer
@@ -95,7 +97,9 @@ class MotionParams:
     hold_settle_tol: float = 0.008  # rad, settle before the expert re-measures the part in the hand
     hold_settle_max: int = 3  # steps at most for that (0.0025 / 8 costs 15 steps per fixture episode, same success)
     contact_settle_max: int = 8  # steps at most settling before a release that follows a contact stop
-    preopen: bool = True  # open only to part width + 3 cm before a simple pick (the expert opens fully): -7 steps
+    # Open only to part width + 3 cm before a simple pick (the expert opens fully): -7 steps with the true state,
+    # but in the judged path (twin from perception) M16 tray bolts were lost in transit with it: off.
+    preopen: bool = False
     contact_lag: float = 0.012  # rad measured behind the modelled command on a contact-checked segment
     sample: float = 0.005  # m path sample spacing
     slip_m: float = 0.005  # m the held part may move in the hand over a forecast carry before it is replanned slower

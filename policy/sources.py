@@ -344,38 +344,96 @@ def _estimator_load(weights: Path, config: dict | None = None) -> None:
     want = (os.environ.get("RC_DETECTOR") or str((config or {}).get("detector") or "")).lower()
     w3joe = (weights / "w3joe" / "detector.pt").is_file()  # the organisers' detector as class voter (task 16)
     _DETECTOR = want or ("network" if has_net else "classical+w3joe" if w3joe else "classical")
-    if _DETECTOR.startswith("classical"):  # "classical" or "classical+w3joe" (box-detector votes on the classes)
-        os.environ["RC_DETECTOR"] = _DETECTOR  # perception.estimator.estimate_classical reads the variant from it
+    strict = os.environ.get("RC_STRICT_DETECTOR") == "1" or bool((config or {}).get("strict_detector"))
+    if not _DETECTOR.startswith("classical"):
+        why = None
         try:
-            import perception.classical  # noqa: F401  (vendored into the public repo; needs OpenCV, in the image)
-        except ImportError as exc:
-            _log(f"estimate: classical detector not importable ({exc}); episodes will hold")
-            _DETECTOR = "none"
-            return
-        _log(f"estimate: detector {_DETECTOR}")
-        if _DETECTOR == "classical+w3joe":  # first load + inference is 15-20 s on CPU: do it here, not in the first /act
-            t0 = time.monotonic()
-            try:
-                from perception.w3joe_detector import warmup
+            from perception.estimator import Estimator  # vendored into the public repo
 
-                _log(f"estimate: w3joe detector warm {warmup()} in {time.monotonic() - t0:.1f} s")
-            except Exception as exc:  # the classical size model classifies alone without it
-                _log(f"estimate: w3joe warmup failed ({exc!r})")
-        return
+            t0 = time.monotonic()
+            _ESTIMATOR = Estimator(root)
+            _log(f"estimate: keypoint network loaded from {root} in {time.monotonic() - t0:.1f} s")
+            return
+        except ImportError as exc:
+            why = f"perception.estimator not importable ({exc})"
+        except Exception as exc:  # missing or bad weights
+            why = f"keypoint network failed to load from {root} ({exc!r})"
+        if strict:  # an A/B run must not silently measure the other detector
+            raise RuntimeError(f"detector {_DETECTOR!r} requested and strict: {why}")
+        _log(f"!!! DETECTOR FALLBACK: {_DETECTOR!r} requested, {why}; using the classical detector instead !!!")
+        _DETECTOR = "classical+w3joe" if w3joe else "classical"
+    os.environ["RC_DETECTOR"] = _DETECTOR  # perception.estimator.estimate_classical reads the variant from it
     try:
-        from perception.estimator import Estimator  # vendored into the public repo
+        import perception.classical  # noqa: F401  (vendored into the public repo; needs OpenCV, in the image)
     except ImportError as exc:
-        _log(f"estimate: perception.estimator not available ({exc}); episodes will hold")
+        if strict:
+            raise RuntimeError(f"classical detector not importable: {exc}") from exc
+        _log(f"!!! NO DETECTOR: perception.classical is not importable ({exc}); EVERY EPISODE WILL HOLD !!!")
         _DETECTOR = "none"
+        return
+    _log(f"estimate: detector {_DETECTOR}")
+    if _DETECTOR == "classical+w3joe":  # first load + inference is 15-20 s on CPU: do it here, not in the first /act
+        t0 = time.monotonic()
+        try:
+            from perception.w3joe_detector import warmup
+
+            _log(f"estimate: w3joe detector warm {warmup()} in {time.monotonic() - t0:.1f} s")
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"w3joe detector failed to load: {exc!r}") from exc
+            _log(f"!!! DETECTOR FALLBACK: w3joe warmup failed ({exc!r}); classical classes only !!!")
+
+
+def live() -> str:
+    """Which detector is really in use (for the load log and the judge's A/B checks)."""
+    return _DETECTOR
+
+
+WARM_OBS = HERE / "warm_obs"  # a stored step-0 observation (the starter's sample frames)
+
+
+def _warm_obs() -> dict:
+    def jpg(name: str) -> str:
+        f = WARM_OBS / f"{name}.jpg"
+        if f.is_file():
+            return base64.b64encode(f.read_bytes()).decode()
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (640, 360), (60, 50, 45)).save(buf, format="JPEG")
+        return base64.b64encode(buf.getvalue()).decode()
+
+    views = ("wrist", "left", "right")
+    return {"schema_version": 3, "episode_id": "load-warm-up", "step": 0, "task_id": "warm-up",
+            "instruction": "Set the bolt down in the tray.",
+            "images": {v: jpg(v) for v in views}, "goal": {v: jpg(f"goal-{v}") for v in views},
+            "proprio": {"joint_pos": [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307],
+                        "joint_vel": [0.0] * 6, "gripper": 0.9968, "ee_pos": [0.5254, -0.0664, 0.3974],
+                        "ee_quat": [0.0, 0.0, 1.0, 0.0]}}
+
+
+def warm_up(mode: str, config: dict) -> None:
+    """Run one whole first step in load(): decode, scene estimate, twin model, expert, a few planned actions.
+    The first episode after a process start otherwise answered /act in 223-314 ms (cold imports under the GIL
+    while the scene is estimated); the real arm's runner allows 100 ms. Never raises."""
+    if mode != "estimate" or _DETECTOR == "none" or os.environ.get("RC_SCENE_SOURCE") or \
+            os.environ.get("RC_WARM_UP", "1") == "0":
         return
     t0 = time.monotonic()
     try:
-        _ESTIMATOR = Estimator(root)
-    except Exception as exc:  # missing or bad weights: hold rather than fail load() (never ready = no score)
-        _log(f"estimate: estimator failed to load from {root} ({exc!r}); episodes will hold")
-        _DETECTOR = "none"
-        return
-    _log(f"estimate: keypoint network loaded from {root} in {time.monotonic() - t0:.1f} s")
+        obs = _warm_obs()
+        scene = estimate_scene(obs)
+        n = 0
+        if scene is not None:
+            from perception.twin import TwinPlanner
+
+            try:
+                n = len(TwinPlanner(obs, scene).produce(8, obs))
+            except Exception as exc:  # e.g. no goals in the stored frame: the imports and the model are warm anyway
+                _log(f"warm-up: no plan for the stored frame ({exc!r})")
+        _log(f"warm-up: scene estimate + twin plan ({n} actions) in {time.monotonic() - t0:.1f} s")
+    except Exception as exc:
+        _log(f"warm-up failed ({exc!r}); the first episode will answer slower")
 
 
 def estimate_scene(obs: dict[str, Any]):
@@ -392,7 +450,7 @@ def estimate_scene(obs: dict[str, Any]):
 PLAN_ON_GOALS = False  # the engine twin sets this: it can plan a washer onto a standing bolt (seat "", on=<bolt>)
 
 
-def text_targets(parts: list, instruction: str | None) -> list[dict]:
+def text_targets(parts: list, instruction: str | None, tray_xy=None) -> list[dict]:
     """Task 22: goals from the instruction text (perception/goals_text.py, 330/330 exact on all phrasings) ->
     targets [{kit_id, seat, pose, on, part_index, on_index, conf, source}] in the order the text names them.
     `part_index` / `on_index` point into `parts` (the exact part the text means); `on` is the base part's kit id
@@ -408,7 +466,7 @@ def text_targets(parts: list, instruction: str | None) -> list[dict]:
         if m:
             found.append(Part(str(i), m.group(1), int(m.group(2)), tuple(np.asarray(p.pos, float)[:2])))
     out = []
-    for g in goals_from_text(instruction or "", found):
+    for g in goals_from_text(instruction or "", found, tray_xy=tray_xy):
         if not g.seat and not (g.on and PLAN_ON_GOALS):  # washer-on-bolt: only the engine twin plans it
             continue
         t = {"kit_id": parts[int(g.part)].kit_id, "seat": g.seat, "conf": 1.0, "source": "text", "pose": g.pose,
@@ -429,7 +487,8 @@ def with_text_goals(scene, obs: dict[str, Any]):
     image = [dict(t) for t in scene.targets or []]
     try:
         _relabel_missing_kind(scene.parts, instruction)
-        text = text_targets(scene.parts, obs.get("instruction"))
+        tray = (getattr(scene, "seats", None) or {}).get("tray")  # perceived tray centre (fixture pose)
+        text = text_targets(scene.parts, obs.get("instruction"), tray_xy=tray[:2] if tray else None)
     except Exception as exc:  # never lose the episode over the parser
         _log(f"text goals failed ({exc!r}); keeping the goal-image targets")
         return scene
@@ -446,11 +505,11 @@ def with_text_goals(scene, obs: dict[str, Any]):
     return scene
 
 
-def read_goals(parts: list, image: list[dict], instruction: str) -> list[dict]:
+def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None) -> list[dict]:
     """The targets for `parts` exactly as with_text_goals reads them (relabel, text, goal views); the goal-view
     targets when the text names nothing. `parts`: objects with kit_id and pos (kit_id may be relabelled in place)."""
     _relabel_missing_kind(parts, instruction)
-    text = text_targets(parts, instruction)
+    text = text_targets(parts, instruction, tray_xy=tray_xy)
     if not text:
         return [dict(t) for t in image]
     return _keep_image_seats(_which_part_from_image(text, image, instruction), image)
@@ -556,6 +615,7 @@ class EstimatePlanner:
         parts = [(p.kit_id, round(float(getattr(p, "conf", 1.0) or 0.0), 2), getattr(p, "state", "")) for p in scene.parts]
         _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
              f"parts {parts}, targets {scene.targets}"[:900])
+        scene.estimate_again = estimate_scene  # the arm twin re-estimates from the start view to redo unfinished goals
         try:
             from perception.twin import TwinPlanner
         except ImportError as exc:
@@ -688,3 +748,33 @@ class SmolVLAPlanner:
             self.target = self.target + delta
             out.append({"values": delta.tolist(), "gripper": float(np.clip(row[6] / 0.8, 0.0, 1.0))})
         return out
+
+
+# ---------------------------------------------------------------------------------------- engine twin
+# Appended by perception/build_twin.py (task 18): estimate mode -> EngineTwinPlanner (the organisers' engine,
+# vendored as rc_twin_engine, rebuilt from the scene estimate) unless RC_TWIN / policy.json "twin" says "arm".
+_start_before_twin = EstimatePlanner.start.__func__
+
+
+def _twin_start(cls, obs: dict[str, Any], config: dict) -> Planner:
+    if (os.environ.get("RC_TWIN") or str((config or {}).get("twin") or "") or "engine").lower() != "engine":
+        return _start_before_twin(cls, obs, config)
+    for key, env in (("motion", "RC_MOTION"), ("look", "RC_TWIN_LOOK")):  # policy.json can set these too
+        if (config or {}).get(key) is not None:
+            os.environ.setdefault(env, str(config[key]))
+    global PLAN_ON_GOALS
+    PLAN_ON_GOALS = True  # text_targets also gives "washer on the bolt" (seat "", on): the engine twin plans it
+    t0 = time.monotonic()
+    scene = estimate_scene(obs)
+    if scene is None:
+        return HoldPlanner()
+    _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
+         f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
+    try:
+        from perception.engine_twin import EngineTwinPlanner
+    except ImportError as exc:
+        raise RuntimeError(f"perception.engine_twin is not importable: {exc}") from exc
+    return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
+
+
+EstimatePlanner.start = classmethod(_twin_start)

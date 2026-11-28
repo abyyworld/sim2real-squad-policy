@@ -59,6 +59,7 @@ class _Unsure(Exception):
 
 
 TRAY_XY = (0.594, 0.083)  # nominal tray centre, robot base frame (the robot is at the origin)
+_TRAY_NOW = [TRAY_XY]  # the tray centre for this call (goals_from_text(tray_xy=...)); the nominal one otherwise
 NEAR_MARGIN = 0.02  # "nearer the tray": the two distances must differ by more than this, else unsure
 
 _SMALL = {"smaller", "smallest", "shorter", "shortest", "small", "little", "short", "tiny"}
@@ -215,7 +216,7 @@ def _nearest(cands: list[Part], word: str, ref: str) -> list[Part]:
             raise _Unsure
         _AMBIG.add(min(cands, key=lambda p: p.size).pid)
         return [min(cands, key=lambda p: p.size)]
-    o = TRAY_XY if ref == "tray" else (0.0, 0.0)
+    o = _TRAY_NOW[0] if ref == "tray" else (0.0, 0.0)
     ranked = sorted(cands, key=lambda p: ((p.xy[0] - o[0]) ** 2 + (p.xy[1] - o[1]) ** 2) ** 0.5, reverse=far)
     d = [((p.xy[0] - o[0]) ** 2 + (p.xy[1] - o[1]) ** 2) ** 0.5 for p in ranked[:2]]
     if abs(d[0] - d[1]) < NEAR_MARGIN:
@@ -263,10 +264,12 @@ def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None = N
 _AMBIG: set[str] = set()
 
 
-def goals_from_text(instruction: str, parts: list[Part]) -> list[Goal]:
+def goals_from_text(instruction: str, parts: list[Part], tray_xy: tuple | None = None) -> list[Goal]:
     """The instruction's goals in execution order. [] when the text names nothing the rules are sure about
-    (the policy then falls back to the goal images): a wrong goal loses the repetition, an empty list does not."""
+    (the policy then falls back to the goal images): a wrong goal loses the repetition, an empty list does not.
+    `tray_xy`: the PERCEIVED tray centre (the fixture moves +-4-6 cm; "nearer the tray" uses the real tray)."""
     _AMBIG.clear()
+    _TRAY_NOW[0] = tuple(tray_xy[:2]) if tray_xy is not None else TRAY_XY
     try:
         return _parse(instruction, list(parts or []))
     except _Unsure:

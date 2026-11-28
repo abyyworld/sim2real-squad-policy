@@ -1,0 +1,47 @@
+{
+  "task_id": "bolt_to_tray",
+  "kind": "tabletop",
+  "visibility": "public",
+  "wire_id": "1",
+  "clutter": [{"part": "nut_m12"}, {"part": "nut_m16"}, {"part": "nut_m20"}, {"part": "nut_m24"}],
+  "description": "P1 (seen). Even seeds: an ISO 4017 M30x100 bolt (printed grey PLA, about 65 g) off the fixture's -y side, lying on its side (half of them), leaning on its head against the fixture's -y face (a quarter) or standing on its head (a quarter). Odd seeds: a DIN 125-A M33 washer (60 mm OD, about 7 g) lying flat. Leave the part in the fixture tray, released and at rest (a bolt with its head and tip inside the tray, in any pose).",
+  "variants": [
+    {
+      "instructions": [
+        "Pick up the bolt and place it in the tray.",
+        "Put the bolt in the tray.",
+        "Drop the bolt into the tray.",
+        "Move the bolt to the tray.",
+        "Place the bolt in the tray.",
+        "Pick up the bolt and put it in the tray.",
+        "Set the bolt down in the tray.",
+        "Carry the bolt over to the tray."
+      ],
+      "parts": [
+        {"id": "bolt", "part": "bolt_m30x100",
+         "spawn": {"xy": [0.72, -0.22], "jitter": [0.06, 0.06], "yaw_deg": 0, "yaw_jitter_deg": 180,
+                   "pose": {"lying": 2, "leaning": 1, "standing": 1}}}
+      ],
+      "goals": [{"part": "bolt", "seat": "tray"}]
+    },
+    {
+      "instructions": [
+        "Pick up the washer and place it in the tray.",
+        "Put the washer in the tray.",
+        "Move the washer to the tray.",
+        "Place the washer in the tray.",
+        "Pick up the washer and put it in the tray.",
+        "Drop the washer into the tray.",
+        "Set the washer down in the tray.",
+        "Carry the washer over to the tray."
+      ],
+      "parts": [
+        {"id": "washer", "part": "washer_m33",
+         "spawn": {"xy": [0.72, -0.22], "jitter": [0.06, 0.06], "yaw_deg": 0, "yaw_jitter_deg": 30}}
+      ],
+      "goals": [{"part": "washer", "seat": "tray"}]
+    }
+  ],
+  "ordered": false,
+  "notes": "Variants: seed % 2 (even: the bolt, odd: the washer), each with its own phrasings and goal picture. Every part is grey PLA, so no phrasing names a material or colour. The bolt's start pose is drawn per seed (spawn pose weights 2:1:1); the leaning one stands 3-8 degrees past its tip-over angle against the block face. Spawn: a 12x12 cm square off the fixture's -y side, the bolt's head in any direction. A blind replay of one seed's actions misses the part on most others. Expert: train/experts/bolt_to_tray.py."
+}

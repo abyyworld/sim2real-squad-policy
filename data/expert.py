@@ -81,6 +81,29 @@ WASHER_SWEEP = 0.0185  # m, see _finish_grasp
 FLANGE_STEP = 0.022  # m per 50 ms step = 0.44 m/s, under the 0.6 m/s stop with room for servo overshoot
 
 
+# A flat nut gripped top-down with its flats `d` deg off the pads stays there (pad friction holds a corner grip; it
+# turns < 5 deg) and the fingers stop wider: measured opening (proprio.gripper) vs |d| per across-flats size, engine
+# 2F-140, 180 grips on Modal (Sat 19:20, expert-owner). Used to find the real yaw when the estimate has none.
+NUT_GRIP_OPENING = {
+    0.036: ((0.0, 5.0, 6.3, 8.6, 11.1, 12.7, 14.4, 20.8, 25.2, 30.0),
+            (0.2880, 0.2890, 0.2905, 0.2934, 0.2979, 0.2996, 0.3023, 0.3094, 0.3113, 0.3118)),
+    0.046: ((0.0, 3.4, 6.5, 8.5, 11.6, 14.7, 20.1, 23.4, 27.0, 30.0),
+            (0.3579, 0.3637, 0.3712, 0.3763, 0.3820, 0.3867, 0.3943, 0.3971, 0.3989, 0.3997)),
+    0.055: ((0.0, 3.2, 5.1, 8.6, 12.9, 15.2, 20.4, 23.0, 27.2, 30.0),
+            (0.4186, 0.4261, 0.4335, 0.4436, 0.4537, 0.4585, 0.4663, 0.4690, 0.4718, 0.4732)),
+}
+NUT_ALIGN_DEG = 6.0  # regrasp a nut whose flats read further than this off the pads
+
+
+def nut_offset_deg(across_flats: float, opening: float) -> float | None:
+    """|flats - pads| in deg from the measured opening, or None (no table for this size, or the reading is not a
+    flat nut of this size between the pads)."""
+    tab = next((v for k, v in NUT_GRIP_OPENING.items() if abs(k - across_flats) < 0.001), None)
+    if tab is None or not tab[1][0] - 0.006 <= opening <= tab[1][-1] + 0.006:
+        return None
+    return float(np.interp(opening, tab[1], tab[0]))
+
+
 def _top_down(yaw: float) -> np.ndarray:
     """Palm rotation with the approach axis (+z) pointing down and finger opening (+y) at `yaw`."""
     y = np.array([math.cos(yaw), math.sin(yaw), 0.0])
@@ -409,7 +432,15 @@ class Expert:
     def _held_rel(self, name: str) -> tuple[np.ndarray, np.ndarray]:
         """The held part's rotation and offset in the palm frame: planned, or measured from the scene now."""
         if self.trust_planned_grasp and self.held is not None and self.held[0] == name:
-            return self.held[1], self.held[2]
+            r_rel, p_rel = self.held[1], self.held[2]
+            if getattr(self, "_nut_aligned", None) == name and abs(float(r_rel[2, 2])) > 0.9:
+                # The opening read flats-on-pads (_align_nut): the nut's yaw mod 60 deg is the palm's, whatever the
+                # estimate said. Applied here, where the grasp is read, so a planner that overwrites `held` with the
+                # estimate after each close (perception/twin.py) still gets it. Body x (a flat normal) -> palm y.
+                th = math.atan2(r_rel[1, 0], r_rel[0, 0])
+                d = (math.pi / 2 - th + math.pi / 6) % (math.pi / 3) - math.pi / 6
+                r_rel = self._rz(d) @ r_rel
+            return r_rel, p_rel
         palm, prot = self.fk(self.env.data.qpos[:6])
         pos, rot = self.scene.part_pose(name)
         return prot.T @ rot, prot.T @ (pos - palm)
@@ -598,8 +629,65 @@ class Expert:
         yield from self.line(above, rot, self.p.retreat_speed)
         yield from self.approach(np.array([point[0], point[1], palm_z]), rot, contact_stop=float(point[2]) > 0.006)
         self._record_grasp(name, np.array([point[0], point[1], palm_z]), rot)
+        self._nut_aligned, self._regripped = None, False
         yield from self.gripper(CLOSED)
-        yield from self.lift(np.array([point[0], point[1]]), rot)
+        if name is not None and yaw_step is not None and self.scene.part_spec(name).shape == "nut":
+            yield from self._align_nut(name, width)
+        yield from self.lift(np.array([point[0], point[1]]), self.fk(self.env.target)[1] if self._regripped else rot)
+
+    def _wrist_turn(self, yaw: float) -> np.ndarray | None:
+        """Joints that turn the top-down palm, where it is, to finger heading `yaw` (or yaw + pi, the same grip)
+        with wrist 3 alone (another IK branch would swing the arm at table height) and the hand clear of the fixture."""
+        palm, _ = self.fk(self.env.target)
+        best = None
+        for cand in (yaw, yaw + math.pi):
+            q = self.ik(palm, _top_down(cand), self.env.target)
+            if q is None or float(np.max(np.abs(q[:5] - self.env.target[:5]))) > 0.05 or not self.fixture_clear(q):
+                continue
+            if best is None or abs(q[5] - self.env.target[5]) < abs(best[5] - self.env.target[5]):
+                best = q
+        return best
+
+    def _regrip(self, q: np.ndarray, width: float) -> Iterator[dict]:
+        self._regripped = True
+        yield from self.gripper(self.open_for(width), 4)
+        yield from self.move_q(q)
+        yield from self.gripper(CLOSED)
+
+    def _align_nut(self, name: str, width: float) -> Iterator[dict]:
+        """Trust mode only (the part can't be re-measured in the hand): a flat nut just gripped top-down whose
+        measured opening says its flats are |d| > NUT_ALIGN_DEG off the pads (the estimate's yaw was off; classical
+        perception has none) is re-gripped with the palm turned +d, then -d, until the opening reads flats-on;
+        if neither does, it goes back to the grip with the smallest opening. Once flats-on, `_held_rel` takes the
+        nut's yaw from the palm. No table for the size, or an odd reading: unchanged."""
+        if not self.trust_planned_grasp:
+            return
+        af = self.scene.part_spec(name).across_flats
+        d = nut_offset_deg(af, self.gripper_opening())
+        if d is None:
+            return
+        if d > NUT_ALIGN_DEG:
+            _, prot = self.fk(self.env.target)
+            yaw0 = math.atan2(prot[1, 1], prot[0, 1])
+            tried = [(self.gripper_opening(), 0.0)]
+            for off in (math.radians(d), -math.radians(d)):
+                q = self._wrist_turn(yaw0 + off)
+                if q is None:
+                    continue
+                self.mark(f"nut flats {d:.0f} deg off the pads: regrip {math.degrees(off):+.0f} deg")
+                yield from self._regrip(q, width)
+                tried.append((self.gripper_opening(), off))
+                d2 = nut_offset_deg(af, tried[-1][0])
+                if d2 is not None and d2 <= NUT_ALIGN_DEG:
+                    break
+            else:
+                best = min(tried)
+                if best[1] != tried[-1][1]:  # back to the narrowest grip seen
+                    q = self._wrist_turn(yaw0 + best[1])
+                    if q is not None:
+                        yield from self._regrip(q, width)
+                return  # never read flats-on: keep the estimate's yaw
+        self._nut_aligned = name
 
     def place_pose(self, name: str, target_pos: np.ndarray, targets_r: list[np.ndarray],
                    release_dz: float = 0.004, open_width: float = 0.05) -> Iterator[dict]:

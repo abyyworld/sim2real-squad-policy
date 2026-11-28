@@ -27,7 +27,7 @@ import numpy as np
 
 from .fk import wrist_camera
 
-MAX_SHIFT = 0.06  # m: a blob further than this from the believed position is another part
+MAX_SHIFT = 0.035  # m: a blob further than this from the believed position is another part (default)
 MIN_PIXELS = 60
 
 
@@ -101,25 +101,46 @@ def hex_yaw(pts: np.ndarray) -> tuple[float, float]:
     return float((corner + math.pi / 6) % (math.pi / 3)), min(strength, 1.5)
 
 
+def _size_error(m: dict, dims: dict) -> float:
+    """How far the measured blob is from this kit part's size, as a fraction (0 = exact)."""
+    length, width = (0.001 * v for v in m["blob_mm"])
+    af = float(dims.get("across_flats", 0.0))
+    if dims["shape"] == "bolt":
+        if m["state"] == "standing":
+            return abs(0.5 * (length + width) - 1.077 * af) / (1.077 * af)
+        full = float(dims["length"]) + float(dims["head_height"])
+        return abs(length - full) / full
+    if dims["shape"] == "nut":
+        if m["state"] == "on_edge":
+            th = float(dims["thickness"])
+            return 0.5 * (abs(length - 1.08 * af) / (1.08 * af) + abs(width - th) / th)
+        return abs(0.5 * (length + width) - 1.077 * af) / (1.077 * af)  # mean of across flats and across corners
+    od = float(dims.get("outer_diameter", 0.0))
+    return abs(0.5 * (length + width) - od) / max(od, 1e-9)
+
+
+def _z_mid(dims: dict) -> float:
+    return 0.5 * float(dims.get("across_flats", 0.0)) if dims["shape"] == "bolt" else 0.5 * float(dims.get("thickness", 0.0))
+
+
+def _reach(dims: dict) -> float:
+    if dims["shape"] == "bolt":
+        return float(dims["length"]) + float(dims["head_height"])
+    return max(float(dims.get("across_flats", 0.0)) * 2 / math.sqrt(3.0), float(dims.get("outer_diameter", 0.0)))
+
+
 def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
-                 exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None) -> dict | None:
+                 exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None,
+                 kits: dict | None = None, max_shift: float = MAX_SHIFT) -> dict | None:
     """See the module docstring. `why` (a list) receives the reasons when the result is None. Two brightness
-    levels: the strict one keeps neighbours apart, the loose one keeps a dim threaded shank in one piece."""
+    levels: the strict one keeps neighbours apart, the loose one keeps a dim threaded shank in one piece.
+    The blobs are taken nearest first: the part is the nearest blob that passes as a part of this kind.
+    `kits` ({kit_id: dims} of what it could be): at this range the SIZE is unambiguous (bolts are 60 / 85 /
+    119 mm long, nuts 36 / 46 / 55 mm across flats), so when that blob does not fit `kit_id` (off by more than
+    12 %) and fits another kit part of the same shape within 6 %, the result carries that part's "kit_id"."""
     why = why if why is not None else []
-    for level in (45.0, 30.0):
-        m = _measure(rgb, joint_pos, kit_id, dims, believed_xy, state, exclude, axis_hint, why, level)
-        if m is not None:
-            return m
-    return None
-
-
-def _measure(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
-                 exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None, level: float = 30.0) -> dict | None:
-    """See the module docstring.  (a list) receives the reason when the result is None."""
-    why = why if why is not None else []
-    shape = dims["shape"]
     state = (state or "").lower()
-    if shape == "bolt" and state == "leaning":
+    if dims["shape"] == "bolt" and state == "leaning":
         why.append("leaning bolt: not measured")
         return None
     cam = wrist_camera(joint_pos)
@@ -131,32 +152,43 @@ def _measure(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, s
         except Exception:
             exclude = None
     believed = np.asarray(believed_xy, float)[:2]
-    af, th = float(dims.get("across_flats", 0.0)), float(dims.get("thickness", 0.0))
-    if shape == "bolt":
-        z_mid = 0.5 * af
-        full = float(dims["length"]) + float(dims["head_height"])
-        expect = full
-    else:
-        z_mid = 0.5 * th
-        expect = max(af * 2 / math.sqrt(3.0), float(dims.get("outer_diameter", 0.0)))
-    cands = []
-    for b in _blob_candidates(_mask(rgb, exclude, level)):
-        pts = _plane_points(cam, b["u"], b["v"], z_mid)
-        d = float(np.linalg.norm(pts.mean(0) - believed))
-        if d < MAX_SHIFT + 0.5 * expect:
-            cands.append((d, b, pts))
-    if not cands:
+    others = [(k, d) for k, d in (kits or {}).items() if k != kit_id and d.get("shape") == dims["shape"]]
+    reach = max_shift + 0.5 * max([_reach(dims)] + [_reach(d) for _, d in others])
+    seen = False
+    for level in (45.0, 30.0):
+        cands = []
+        for b in _blob_candidates(_mask(rgb, exclude, level)):
+            dist = float(np.linalg.norm(_plane_points(cam, b["u"], b["v"], _z_mid(dims)).mean(0) - believed))
+            if dist < reach:
+                cands.append((dist, b))
+        seen = seen or bool(cands)
+        for _, b in sorted(cands, key=lambda c: c[0]):
+            own = _fit(cam, b, _plane_points(cam, b["u"], b["v"], _z_mid(dims)), dims, believed, _z_mid(dims), axis_hint, why, max_shift)
+            own_err = _size_error(own, dims) if own is not None else 9.9
+            if own is not None and own_err <= 0.12:
+                return own
+            best = None
+            for kid, d in others:
+                m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], _z_mid(d)), d, believed, _z_mid(d), axis_hint, [], max_shift)
+                if m is not None:
+                    err = _size_error(m, d)
+                    if best is None or err < best[0]:
+                        best = (err, kid, m)
+            if best is not None and best[0] < 0.06 and (dims["shape"] != "nut" or best[2]["state"] != "flat"
+                                                        or "flat_yaw" in best[2]):  # a flat nut must read as a hexagon
+                m = best[2]
+                m["kit_id"] = best[1]
+                m["size_err"] = [round(own_err, 3) if own is not None else None, round(best[0], 3)]
+                return m
+            if own is not None:
+                return own  # a loose fit, and nothing fits better
+    if not seen:
         why.append("no blob near the believed position")
-        return None
-    for _, b, pts in sorted(cands, key=lambda c: c[0]):  # the nearest blob that passes as this part
-        m = _fit(cam, b, pts, dims, believed, z_mid, axis_hint, why)
-        if m is not None:
-            return m
     return None
 
 
-def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid: float, axis_hint, why: list
-         ) -> dict | None:
+def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid: float, axis_hint, why: list,
+         max_shift: float = MAX_SHIFT) -> dict | None:
     shape = dims["shape"]
     af = float(dims.get("across_flats", 0.0))
     if shape == "bolt":
@@ -202,16 +234,16 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
             out.update(pos=[float(c[0]), float(c[1]), 0.5 * af], axis=[float(minor[0]), float(minor[1]), 0.0],
                        state="on_edge")
         else:
-            if not 0.8 * expect <= length <= 1.25 * expect:
-                why.append(f"blob {out['blob_mm']} mm is not a {1000 * expect:.0f} mm {shape}")
-                return None
+            if not 0.8 * expect <= length <= 1.25 * expect or width < 0.85 * length:
+                why.append(f"blob {out['blob_mm']} mm is not a {1000 * expect:.0f} mm {shape} lying flat")
+                return None  # a hexagon or a ring from above is as wide as it is long
             out.update(pos=[float(c[0]), float(c[1]), z_mid], axis=[0.0, 0.0, 1.0], state="flat")
             if shape == "nut":
                 yaw, strength = hex_yaw(pts)
                 if 0.5 <= strength <= 1.5:
                     out.update(flat_yaw=yaw, hex=round(strength, 2))
     shift = float(np.linalg.norm(np.asarray(out["pos"][:2]) - believed))
-    if shift > MAX_SHIFT:
+    if shift > max_shift:
         why.append(f"blob {1000 * shift:.0f} mm from the believed position")
         return None
     out["shift_mm"] = round(1000 * shift, 1)
