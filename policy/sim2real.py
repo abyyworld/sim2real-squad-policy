@@ -264,3 +264,35 @@ class Sim2RealPolicy(Policy):
                     del self.sessions[old.episode_id]
                 s = self.sessions[episode_id] = Session(episode_id, obs, self.mode, self.config)
             return s
+
+
+# ---------------------------------------------------------------------------------------- engine twin
+# Appended by perception/build_twin.py (task 18): every observation handed to a closed-loop planner says how
+# many planner actions the arm had applied when it was taken (holds are steps the planner never produced).
+_reply_before_stamp = Session.reply
+
+
+def _reply_stamped(self, step, joint_pos, obs=None):
+    if obs is not None and "_applied" not in obs:
+        obs["_applied"] = self.sent
+    return _reply_before_stamp(self, step, joint_pos, obs)
+
+
+Session.reply = _reply_stamped
+
+# How long /act may wait for the planner (RC_WAIT_MS) can also come from /weights/policy.json ("wait_ms"): the
+# judged sim is lockstep, so a long wait costs no steps (only /act budget) and replaces the hold steps that
+# land in the middle of a planned move; the real arm needs the short default (replies under 100 ms).
+_load_before_twin = Sim2RealPolicy.load
+
+
+def _load_with_wait(self) -> None:
+    global WAIT_S
+    _load_before_twin(self)
+    ms = os.environ.get("RC_WAIT_MS") or self.config.get("wait_ms")
+    if ms:
+        WAIT_S = float(ms) / 1000.0
+        _log(f"/act waits up to {1e3 * WAIT_S:.0f} ms for the planner")
+
+
+Sim2RealPolicy.load = _load_with_wait

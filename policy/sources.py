@@ -626,3 +626,33 @@ class SmolVLAPlanner:
             self.target = self.target + delta
             out.append({"values": delta.tolist(), "gripper": float(np.clip(row[6] / 0.8, 0.0, 1.0))})
         return out
+
+
+# ---------------------------------------------------------------------------------------- engine twin
+# Appended by perception/build_twin.py (task 18): estimate mode -> EngineTwinPlanner (the organisers' engine,
+# vendored as rc_twin_engine, rebuilt from the scene estimate) unless RC_TWIN / policy.json "twin" says "arm".
+_start_before_twin = EstimatePlanner.start.__func__
+
+
+def _twin_start(cls, obs: dict[str, Any], config: dict) -> Planner:
+    if (os.environ.get("RC_TWIN") or str((config or {}).get("twin") or "") or "engine").lower() != "engine":
+        return _start_before_twin(cls, obs, config)
+    for key, env in (("motion", "RC_MOTION"), ("look", "RC_TWIN_LOOK")):  # policy.json can set these too
+        if (config or {}).get(key) is not None:
+            os.environ.setdefault(env, str(config[key]))
+    global PLAN_ON_GOALS
+    PLAN_ON_GOALS = True  # text_targets also gives "washer on the bolt" (seat "", on): the engine twin plans it
+    t0 = time.monotonic()
+    scene = estimate_scene(obs)
+    if scene is None:
+        return HoldPlanner()
+    _log(f"estimate: scene in {time.monotonic() - t0:.2f} s: fixture {scene.fixture}, "
+         f"{len(scene.parts)} parts, targets {scene.targets}"[:600])
+    try:
+        from perception.engine_twin import EngineTwinPlanner
+    except ImportError as exc:
+        raise RuntimeError(f"perception.engine_twin is not importable: {exc}") from exc
+    return EngineTwinPlanner(obs, scene, estimate=estimate_scene)
+
+
+EstimatePlanner.start = classmethod(_twin_start)
