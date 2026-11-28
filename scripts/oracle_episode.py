@@ -55,8 +55,10 @@ def main() -> None:
             if res.done:
                 break
             obs = encode_obs(env.spec, env.step_count, res.obs, 90)
+        stop = getattr(env, "protective_stop", None)
         print(f"{args.task} seed {seed}: success {res.success} steps {env.step_count} score {res.score:.2f} "
-              f"calls {calls} mean act {1e3 * act_s / calls:.0f} ms (total {act_s:.1f} s)", flush=True)
+              f"calls {calls} mean act {1e3 * act_s / calls:.0f} ms (total {act_s:.1f} s) "
+              f"protective_stop {stop}", flush=True)
 
 
 if __name__ == "__main__":

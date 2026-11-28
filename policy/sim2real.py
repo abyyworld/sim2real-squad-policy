@@ -7,7 +7,9 @@ Per episode (keyed by episode_id) a background producer builds a planner from th
   - it tracks the commanded target itself (step-0 proprio.joint_pos + every delta sent) and holds while
     the arm lags more than TRACK_GUARD rad (the real runner fails at 0.25), re-basing on the measured joints
     if the lag does not clear;
-  - each value is clipped to 0.049 rad (a step over 0.05 may fail an episode on the real arm);
+  - each value is clipped to 0.049 rad (a step over 0.05 may fail an episode on the real arm), then
+    policy/safety.py keeps J1/J3 in range, every joint origin in the safety box and the flange under
+    0.5 m/s (the protective stop is 0.6); motion it defers is sent before the next queued action;
   - a repeated (episode_id, step) gets the same reply; any planner error holds, never an HTTP 500.
 Nothing branches on sim vs real: no request field says which, and both send wrist/left/right.
 
@@ -44,7 +46,7 @@ for p in (ROOT, ROOT.parent):
     if (p / "perception").is_dir() and str(p) not in sys.path:
         sys.path.append(str(p))
 
-from . import sources  # noqa: E402
+from . import safety, sources  # noqa: E402
 
 CHUNK = int(os.environ.get("RC_CHUNK", "16"))
 WAIT_S = float(os.environ.get("RC_WAIT_MS", "80")) / 1000.0
@@ -82,6 +84,8 @@ class Session:
         self.stop = False
         self.replies: dict[int, tuple[np.ndarray, dict]] = {}  # step -> (q_cmd before, reply)
         self.guard_holds = 0
+        self.safety = safety.Guard()  # protective-stop limits on every outgoing step (policy/safety.py)
+        self.carry = np.zeros(6)  # motion the speed guard deferred, sent before the next queued action
         self.calls = self.holds = self.sent = 0
         self.max_act_ms = 0.0
         self.latest: tuple[int, dict] = (int(obs.get("step", 0)), obs)  # newest observation, for closed-loop planners
@@ -145,21 +149,30 @@ class Session:
         else:
             self.guard_holds = 0
             with self.cond:
-                if not self.queue and not self.finished:
+                if not self.queue and not self.finished and not self.carry.any():
                     self.cond.wait_for(lambda: self.queue or self.finished, timeout=WAIT_S)
-                n = min(CHUNK, len(self.queue))
-                actions = [self.queue.popleft() for _ in range(n)]
+                out = []
+                while len(out) < CHUNK:
+                    if np.abs(self.carry).max() > 1e-6:
+                        # finish the last action's motion first (the speed guard spread it out), so a
+                        # gripper change never comes before the arm has arrived
+                        want, grip = self.carry, self.grip
+                    elif self.queue:
+                        a = self.queue.popleft()
+                        want, grip = np.asarray(a["values"], float), max(0.0, min(1.0, float(a["gripper"])))
+                    else:
+                        break
+                    clipped = np.clip(want, -MAX_DELTA, MAX_DELTA)
+                    safe, carry = self.safety.step(self.q_cmd, clipped)
+                    self.carry = carry + (want - clipped)
+                    self.grip = grip
+                    out.append({"type": "joint_delta", "values": [float(v) for v in safe], "gripper": grip})
+                    self.q_cmd = self.q_cmd + safe
                 self.cond.notify_all()
-            if not actions:
+            if not out:
                 reply = _hold(self.grip)
                 self.holds += 1
             else:
-                out = []
-                for a in actions:
-                    values = [max(-MAX_DELTA, min(MAX_DELTA, float(v))) for v in a["values"]]
-                    self.grip = max(0.0, min(1.0, float(a["gripper"])))
-                    out.append({"type": "joint_delta", "values": values, "gripper": self.grip})
-                    self.q_cmd = self.q_cmd + np.asarray(values)
                 reply = {"type": "action_chunk", "actions": out}
                 self.sent += len(out)
         self.replies = {k: v for k, v in self.replies.items() if k >= step - 64}
@@ -195,7 +208,8 @@ class Sim2RealPolicy(Policy):
                 session.max_act_ms = max(session.max_act_ms, ms)
                 if session.calls % 25 == 0:
                     _log(f"{episode_id}: step {step}, {session.calls} calls, {session.sent} actions sent, "
-                         f"{session.holds} holds, max act {session.max_act_ms:.0f} ms")
+                         f"{session.holds} holds, {session.safety.scaled} speed-scaled, "
+                         f"{session.safety.dropped} box-cut, max act {session.max_act_ms:.0f} ms")
             return reply
         except Exception as exc:  # never an HTTP 500: that ends the repetition as a team failure
             _log(f"{episode_id} step {step}: act failed ({exc!r}); holding")
