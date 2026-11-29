@@ -772,7 +772,7 @@ class FastExpert(Expert):
                 return
             self.grip = float(g)
             yield from self._step(tgt - np.asarray(self.real.target, float), g)
-LEAN_DEFAULTS = {'preopen': True, 'settle_stall': True, 'brisk_lift': False, 'lift_turn': False, 'merge_retreat': False, 'merge_same': True, 'tray_fast': True, 'tray_release': 0.04, 'tray_open_steps': 4, 'pick_fast': False, 'pick_slow_zone': 0.015, 'pick_min_close': 3, 'pick_still': 2, 'pick_lift_speed': 0.02, 'lay_safe': False, 'lay_hang': 30.0, 'lay_max': 60.0, 'lay_spots': 3, 'transit': True, 'transit_fixture_margin': 0.005, 'transit_free_margin': 0.012, 'transit_carry_via': False, 'expert': {'joint_speed': 0.046, 'pre_place_offset': 0.05}}
+LEAN_DEFAULTS = {'preopen': True, 'settle_stall': True, 'brisk_lift': False, 'lift_turn': False, 'merge_retreat': False, 'merge_same': True, 'tray_fast': True, 'tray_release': 0.04, 'tray_open_steps': 4, 'expert': {'joint_speed': 0.046, 'pre_place_offset': 0.05}}
 _ANNOUNCED: set = set()
 
 def _announce(line: str) -> None:
@@ -781,7 +781,7 @@ def _announce(line: str) -> None:
         print(f'[sim2real] motion: {line}', flush=True)
 
 def lean_banner(lean: dict, p) -> str:
-    cuts = [text for text, on in (('fingers open on the way', lean['preopen']), (f"tray fast (release {lean['tray_release']:g} m, open {lean['tray_open_steps']} steps)", lean['tray_fast']), (f"pick fast (slow zone {lean['pick_slow_zone']:g} m, held after {lean['pick_still']} still, lift {lean['pick_lift_speed']:g} m/step)", lean['pick_fast']), (f"hang-safe lay-down ({lean['lay_hang']:g} deg hang, <= {lean['lay_max']:g} deg, {lean['lay_spots']} spots)", lean['lay_safe']), ('free-space transit', lean['transit']), ('settle ends on a stalled lag', lean['settle_stall']), ('brisk lift', lean['brisk_lift']), ('lift merged into the transfer' + ('' if lean['merge_same'] else ' (any pose)'), lean['lift_turn']), ('retreat merged into the next move', lean['merge_retreat'])) if on]
+    cuts = [text for text, on in (('fingers open on the way', lean['preopen']), (f"tray fast (release {lean['tray_release']:g} m, open {lean['tray_open_steps']} steps)", lean['tray_fast']), ('settle ends on a stalled lag', lean['settle_stall']), ('brisk lift', lean['brisk_lift']), ('lift merged into the transfer' + ('' if lean['merge_same'] else ' (any pose)'), lean['lift_turn']), ('retreat merged into the next move', lean['merge_retreat'])) if on]
     return f"lean (joint_speed {p.joint_speed:g}, slow zone {p.pre_place_offset:g} m, transfer height {p.transit_z:g} m; {', '.join(cuts) or 'no dead-time cuts'})"
 
 def lean_params(src=None) -> dict:
@@ -798,26 +798,11 @@ def lean_params(src=None) -> dict:
             p[k] = type(LEAN_DEFAULTS[k])(v)
         else:
             p['expert'][k] = v
-    pflag = os.environ.get('RC_PICK_FAST', '').strip().lower()
-    if pflag in ('1', 'on', 'yes', 'true'):
-        p['pick_fast'] = True
-    elif pflag in ('0', 'off', 'no', 'false'):
-        p['pick_fast'] = False
     flag = os.environ.get('RC_TRAY_FAST', '').strip().lower()
     if flag in ('1', 'on', 'yes', 'true'):
         p['tray_fast'] = True
     elif flag in ('0', 'off', 'no', 'false'):
         p['tray_fast'] = False
-    lflag = os.environ.get('RC_LAY_SAFE', '').strip().lower()
-    if lflag in ('1', 'on', 'yes', 'true'):
-        p['lay_safe'] = True
-    elif lflag in ('0', 'off', 'no', 'false'):
-        p['lay_safe'] = False
-    tflag = os.environ.get('RC_TRANSIT', '').strip().lower()
-    if tflag in ('1', 'on', 'yes', 'true'):
-        p['transit'] = True
-    elif tflag in ('0', 'off', 'no', 'false'):
-        p['transit'] = False
     return p
 
 class _Captured(Exception):
@@ -837,19 +822,13 @@ class LeanExpert(Expert):
                 if not hasattr(ep, k):
                     raise KeyError(f'unknown expert parameter {k!r}')
                 setattr(ep, k, tuple(v) if isinstance(v, list) else type(getattr(ep, k))(v))
-        if self.lean['pick_fast']:
-            ep = dataclasses.replace(ep)
-            ep.lift_speed = float(self.lean['pick_lift_speed'])
         super().__init__(env, scene, trust_planned_grasp, ep)
         self._preopened = False
-        self._in_pick = 0
         self._dry = False
         self._dry_marks: list = []
         self._armed = False
         self._in_place = False
         self.merges = {'lift': 0, 'retreat': 0, 'kept': 0}
-        self._tr_pend = None
-        self.transits = {'carry': 0, 'carry_via': 0, 'pick': 0, 'pick_via': 0, 'kept': 0}
         _announce(lean_banner(self.lean, self.p))
 
     def settle(self, max_steps: int=25) -> Iterator[dict]:
@@ -857,9 +836,6 @@ class LeanExpert(Expert):
             return
         if not self._armed:
             yield from self._drain()
-        yield from self._settle_inner(max_steps)
-
-    def _settle_inner(self, max_steps: int) -> Iterator[dict]:
         if not self.lean['settle_stall']:
             yield from super().settle(max_steps)
             return
@@ -880,9 +856,6 @@ class LeanExpert(Expert):
             self._preopened = True
             return
         yield from self._drain()
-        if value == CLOSED and self.lean['pick_fast'] and self._in_pick:
-            yield from self._fast_close(value, steps)
-            return
         if value == CLOSED and self._preopened:
             self._preopened = False
             last = self.gripper_opening()
@@ -895,48 +868,6 @@ class LeanExpert(Expert):
                     break
                 last = now
         yield from super().gripper(value, steps)
-
-    def _fast_close(self, value: float, steps: int | None) -> Iterator[dict]:
-        if self._preopened:
-            self._preopened = False
-            last = self.gripper_opening()
-            for _ in range(10):
-                if abs(last - self.grip) <= 0.08:
-                    break
-                yield from self._emit(np.zeros(6), self.grip)
-                now = self.gripper_opening()
-                if abs(now - last) < 0.004:
-                    break
-                last = now
-        yield from self.settle()
-        steps = self.p.grip_steps if steps is None else steps
-        self.grip = value
-        last, still = (self.gripper_opening(), 0)
-        lo, need = (int(self.lean['pick_min_close']) - 1, int(self.lean['pick_still']))
-        for i in range(steps + 8):
-            yield from self._emit(np.zeros(6), value)
-            now = self.gripper_opening()
-            still = still + 1 if abs(now - last) < 0.004 else 0
-            last = now
-            if i >= lo and still >= need:
-                break
-        self._finish_grasp()
-
-    def _picking(self, routine) -> Iterator[dict]:
-        self._in_pick += 1
-        try:
-            return (yield from routine())
-        finally:
-            self._in_pick -= 1
-
-    def pick(self, name: str) -> Iterator[dict]:
-        return (yield from self._picking(lambda: Expert.pick(self, name)))
-
-    def pick_at(self, *args, **kwargs) -> Iterator[dict]:
-        return (yield from self._picking(lambda: Expert.pick_at(self, *args, **kwargs)))
-
-    def pick_leaning(self, *args, **kwargs) -> Iterator[dict]:
-        return (yield from self._picking(lambda: Expert.pick_leaning(self, *args, **kwargs)))
     MERGE_MARGIN = 0.012
     FIXTURE_MARGIN = 0.005
 
@@ -959,7 +890,6 @@ class LeanExpert(Expert):
             pass
 
     def _drain(self) -> Iterator[dict]:
-        yield from self._tr_send()
         pend = self._deferred()
         if pend is None:
             return
@@ -1071,11 +1001,6 @@ class LeanExpert(Expert):
     def move_q(self, goal, speed: float | None=None) -> Iterator[dict]:
         if self._dry:
             raise _Captured(goal)
-        if getattr(self, '_tr_first', False) and self._in_place:
-            self._tr_first = False
-            if self._tr_pend is None and self._carried() is not None:
-                self._tr_pend = ('high', np.asarray(goal, float).copy(), speed)
-                return
         if self._armed:
             self._armed = False
             if not np.allclose(np.asarray(goal, float), self._armed_goal, atol=1e-06) and (not self._clear_along(self.env.target, goal, held=self._armed_held)):
@@ -1092,71 +1017,25 @@ class LeanExpert(Expert):
         yield from super().move_q(goal, speed)
 
     def move(self, pos, rot, speed: float | None=None) -> Iterator[dict]:
-        if self._tr_pend == ('rise',) and self._in_pick and (not self._dry):
-            self._tr_pend = ('travel', np.asarray(pos, float).copy(), np.asarray(rot, float).copy(), speed)
-            return
         if self._dry or self._deferred() is None:
             yield from super().move(pos, rot, speed)
             return
         yield from self._merge_into(lambda: Expert.move(self, pos, rot, speed), self._carried())
 
-    def lay_down(self, name: str) -> Iterator[dict]:
-        self._lay_tries = 0
-        yield from Expert.lay_down(self, name)
-
     def place_poses(self, name, positions, targets_r, release_dz=0.004, open_width=0.05) -> Iterator[dict]:
-        if self.lean['lay_safe'] and float(getattr(self, '_back_off', 0.0) or 0.0) > 0:
-            self._lay_tries = getattr(self, '_lay_tries', 0) + 1
-            if self._lay_tries <= int(self.lean['lay_spots']):
-                keep = self._hang_safe(name, targets_r)
-                if len(keep) < len(targets_r):
-                    last = self._lay_tries == int(self.lean['lay_spots'])
-                    self.mark(f'lay-down: {len(keep)}/{len(targets_r)} releases hang-safe (spot {self._lay_tries})')
-                    rejection = f'no collision-free placement for {name} (no hang-safe release clear here)'
-                    if keep:
-                        try:
-                            yield from self._place_poses(name, [positions[i] for i in keep], [targets_r[i] for i in keep], release_dz, open_width)
-                            return
-                        except RuntimeError as exc:
-                            if not str(exc).startswith(f'no collision-free placement for {name} '):
-                                raise
-                    if not last:
-                        raise RuntimeError(rejection)
-        yield from self._place_poses(name, positions, targets_r, release_dz, open_width)
-
-    def _hang_safe(self, name, targets_r) -> list:
-        r_rel, _ = self._held_rel(name)
-        a = np.asarray(r_rel, float)[:, 0]
-        k = np.cross([0.0, 0.0, 1.0], a)
-        n = float(np.linalg.norm(k))
-        if n < 1e-06:
-            return list(range(len(targets_r)))
-        k /= n
-        e = -math.radians(float(self.lean['lay_hang']))
-        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-        real = (np.eye(3) + math.sin(e) * K + (1 - math.cos(e)) * K @ K) @ a
-        s = math.sin(math.radians(float(self.lean['lay_max']))) + 1e-06
-        return [i for i, rt in enumerate(targets_r) if abs(float((np.asarray(rt, float) @ np.asarray(r_rel, float).T @ real)[2])) <= s]
-
-    def _place_poses(self, name, positions, targets_r, release_dz, open_width) -> Iterator[dict]:
 
         def routine():
             self._in_place = True
-            self._tr_first = bool(self.lean['transit'])
             try:
                 yield from Expert.place_poses(self, name, positions, targets_r, release_dz, open_width)
             finally:
                 self._in_place = False
-                self._tr_first = False
         if self._dry or self._deferred() is None:
             yield from routine()
             return
         yield from self._merge_into(routine, self._carried())
 
     def _line_or(self, pos, rot, speed_m, q_known) -> Iterator[dict]:
-        if self._tr_pend is not None and self._tr_pend[0] == 'high' and self._in_place and (not self._dry):
-            yield from self._tr_carry(pos, rot, speed_m, q_known)
-            return
         if self.lean['merge_retreat'] and self._in_place and (not self._dry) and (self.grip > 0.05) and (abs(speed_m - self.p.retreat_speed) < 1e-09):
             yield from self._drain()
             self._set_deferred(('retreat', np.asarray(pos, float).copy(), np.asarray(rot, float).copy(), speed_m, np.asarray(q_known, float).copy()))
@@ -1165,9 +1044,6 @@ class LeanExpert(Expert):
         yield from super()._line_or(pos, rot, speed_m, q_known)
 
     def line(self, pos, rot, speed_m: float=0.006, stop_on_contact: bool=False) -> Iterator[dict]:
-        if self._tr_pend is not None and self._tr_pend[0] == 'travel' and self._in_pick and (not self._dry) and (not stop_on_contact):
-            yield from self._tr_pick(pos, rot, speed_m)
-            return
         pend = self._deferred()
         if pend is not None and (not self._dry) and (not stop_on_contact):
             p0, r0 = self.fk(self.env.target)
@@ -1183,8 +1059,6 @@ class LeanExpert(Expert):
 
     def approach(self, pos, rot, contact_stop: bool=True, slow_zone: float | None=None) -> Iterator[dict]:
         yield from self._drain()
-        if self.lean['pick_fast'] and self._in_pick and (slow_zone is None):
-            slow_zone = float(self.lean['pick_slow_zone'])
         yield from super().approach(pos, rot, contact_stop, slow_zone)
 
     def lift(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
@@ -1221,117 +1095,6 @@ class LeanExpert(Expert):
         for _ in range(int(self.lean['tray_open_steps'])):
             yield from self._emit(np.zeros(6), self.grip)
         yield from self.line(over, rot_t, self.p.retreat_speed)
-
-    def rise(self) -> Iterator[dict]:
-        if self.lean['transit'] and self._in_pick and (not self._dry) and (self._tr_pend is None) and (self.grip > 0.05):
-            self._tr_pend = ('rise',)
-            return
-        yield from super().rise()
-
-    def _line_q(self, q0, pos, rot, speed_m):
-        p0, _ = self.fk(np.asarray(q0, float))
-        pos = np.asarray(pos, float)
-        q = np.asarray(q0, float).copy()
-        for f in _ex._ramp(float(np.linalg.norm(pos - p0)), speed_m):
-            q1 = self.ik(p0 + (pos - p0) * f, rot, q)
-            if q1 is None:
-                return None
-            q = np.asarray(q1, float)
-        return q
-
-    def _with_target(self, q, fn):
-        saved = self.env.target
-        self.env.target = np.asarray(q, float).copy()
-        try:
-            return fn()
-        finally:
-            self.env.target = saved
-
-    def _tr_clear(self, q0, q1, held=None) -> bool:
-        self.FIXTURE_MARGIN = float(self.lean['transit_fixture_margin'])
-        self.MERGE_MARGIN = float(self.lean['transit_free_margin'])
-        try:
-            return self._clear_along(q0, q1, held=held)
-        finally:
-            del self.FIXTURE_MARGIN, self.MERGE_MARGIN
-
-    def _tr_send(self) -> Iterator[dict]:
-        pend, self._tr_pend = (self._tr_pend, None)
-        if pend is None:
-            return
-        if pend[0] == 'high':
-            yield from Expert.move_q(self, pend[1], pend[2])
-        else:
-            yield from Expert.rise(self)
-            if pend[0] == 'travel':
-                yield from Expert.move(self, pend[1], pend[2], pend[3])
-
-    def _tr_carry(self, pos, rot, speed_m, q_pre) -> Iterator[dict]:
-        q_high, speed = (self._tr_pend[1], self._tr_pend[2])
-        held = self._carried()
-        start = np.asarray(self.env.target, float).copy()
-        q_pre = np.asarray(q_pre, float)
-        if self._tr_clear(start, q_pre, held=held):
-            self._tr_pend = None
-            self.transits['carry'] += 1
-            self.mark('transit: straight to the pre-place pose')
-            yield from Expert.move_q(self, q_pre, speed)
-            return
-        for k in (0.04, 0.08, 0.12) if self.lean['transit_carry_via'] else ():
-            q_w = self._line_q(q_pre, np.asarray(pos, float) + np.array([0.0, 0.0, k]), rot, speed_m)
-            if q_w is not None and self._tr_clear(start, q_w, held=held) and self._tr_clear(q_w, q_pre, held=held):
-                self._tr_pend = None
-                self.transits['carry_via'] += 1
-                self.mark(f'transit: to {100 * k:.0f} cm over the pre-place pose')
-                yield from Expert.move_q(self, q_w, speed)
-                yield from Expert._line_or(self, pos, rot, speed_m, q_pre)
-                return
-        self.transits['kept'] += 1
-        yield from self._tr_send()
-        yield from Expert._line_or(self, pos, rot, speed_m, q_pre)
-
-    def _tr_pick(self, above, rot, speed_m) -> Iterator[dict]:
-        _kind, high, hrot, mspeed = self._tr_pend
-        start = np.asarray(self.env.target, float).copy()
-        palm, prot = self.fk(start)
-        z = self.reachable_z(palm, prot)
-        risen = start if z is None or z < palm[2] + 0.01 else self._line_q(start, [palm[0], palm[1], z], prot, self.p.retreat_speed)
-
-        def travel():
-            q = self.ik(high, hrot, self.env.target)
-            for seed in self._seeds()[1:]:
-                if q is not None:
-                    break
-                q = self.ik(high, hrot, seed)
-            return q
-        q_high = None if risen is None else self._with_target(risen, travel)
-        above = np.asarray(above, float)
-        q_above = None
-        if q_high is not None and self.path_clear(risen, q_high):
-            q_above = self._line_q(q_high, above, rot, speed_m)
-        if q_above is None:
-            self.transits['kept'] += 1
-            yield from self._tr_send()
-            yield from Expert.line(self, above, rot, speed_m)
-            return
-        if self._tr_clear(start, q_above):
-            self._tr_pend = None
-            self.transits['pick'] += 1
-            self.mark('transit: straight to the hover pose')
-            yield from Expert.move_q(self, q_above, mspeed)
-            return
-        for k in (0.05, 0.1):
-            q_w = self.ik(above + np.array([0.0, 0.0, k]), rot, q_above if q_above is not None else q_high if q_high is not None else start)
-            if q_w is not None and self._tr_clear(start, q_w):
-                self._tr_pend = None
-                self.transits['pick_via'] += 1
-                self.mark(f'transit: to {100 * k:.0f} cm over the hover pose')
-                yield from Expert.move_q(self, q_w, mspeed)
-                yield from Expert.line(self, above, rot, speed_m)
-                return
-        self.transits['kept'] += 1
-        yield from self._tr_send()
-        yield from Expert.line(self, above, rot, speed_m)
 
     def _lift_plain(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
         thin = True

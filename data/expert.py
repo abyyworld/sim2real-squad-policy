@@ -68,7 +68,7 @@ def _ramp(distance: float, speed: float, ramp: int=4) -> list[float]:
 
 def _wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
-BOLT_AIM_MM = {0.016: (-0.79, 0.21)}
+BOLT_AIM_MM = {0.016: (0.215, 0.795)}
 
 def _bolt_aim(part) -> np.ndarray:
     if os.environ.get('RC_BOLT_AIM', '1').strip().lower() in ('0', 'off', 'no') or os.environ.get('RC_REAL_MODE', 'off').strip().lower() not in ('', 'off'):
@@ -78,6 +78,17 @@ def _bolt_aim(part) -> np.ndarray:
         if abs(d - dia) < 0.001:
             return np.array([dx, dy, 0.0]) / 1000.0
     return np.zeros(3)
+FLAT_PRESS_TIP = 0.138
+
+def _flat_press_sizes() -> set:
+    if os.environ.get('RC_REAL_MODE', 'off').strip().lower() not in ('', 'off'):
+        return set()
+    v = os.environ.get('RC_FLAT_PRESS', '1').strip().lower()
+    if v in ('', '0', 'off', 'no', 'false'):
+        return set()
+    if v in ('1', 'on', 'yes', 'true'):
+        return {16}
+    return {int(round(float(x))) for x in v.replace(';', ',').split(',') if x.strip()}
 
 @dataclass
 class ExpertParams:
@@ -1016,12 +1027,86 @@ class Expert:
             targets = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)]
             try:
                 yield from self.place_pose(name, pos, targets, release_dz=self._hole_release_dz(goal, pos), open_width=part.across_flats)
+                if not goal.on and int(round(1000 * float(getattr(part, 'diameter', 0.0) or 0.0))) in _flat_press_sizes():
+                    try:
+                        yield from self.flat_press(name, goal)
+                    except RuntimeError as exc:
+                        self.mark(f'flat press skipped: {exc}')
                 return
             except RuntimeError:
                 if attempt:
                     raise
                 yield from self.set_down_flat(name)
                 yield from self.rest(name)
+
+    def flat_press(self, name: str, goal) -> Iterator[dict]:
+        part = self.scene.part_spec(name)
+        pos, quat = self.scene.seated_pose(goal)
+        axis = self._quat_mat(quat)[:, 0]
+        top = np.asarray(pos, float) + axis * (float(part.under_head_x) + float(part.head_height))
+        depth = float(os.environ.get('RC_FLAT_PRESS_MM', '1.5')) / 1000.0
+        hold = int(os.environ.get('RC_FLAT_PRESS_HOLD', '6'))
+        above = np.array([top[0], top[1], top[2] + FLAT_PRESS_TIP + 0.015])
+        q0 = self.env.target.copy()
+        along = getattr(self, '_clear_along', None)
+        pend = self._deferred() if getattr(self, '_deferred', None) is not None else None
+        q_top = None
+        if pend is not None:
+            q_top = pend[4] if pend[4] is not None else self.ik(pend[1], pend[2], q0)
+        cands = []
+        for a in np.linspace(0.0, math.pi, 12, endpoint=False):
+            rot = _top_down(self._yaw_near(a))
+            for seed in [q0, *self._seeds()[1:]]:
+                q = self.ik(above, rot, seed)
+                if q is not None and self.limits_ok(q) and self.arm_clear(q):
+                    cands.append((rot, q))
+                    break
+        if not cands:
+            raise RuntimeError('no top-down pose over the bore')
+        cost = lambda qa, qb: float(np.max(np.abs(np.asarray(qb) - np.asarray(qa))))
+        plan = None
+        for rot, q in sorted(cands, key=lambda c: cost(q0, c[1])):
+            if self.path_clear(q0, q) and (along is None or along(q0, q, None)) and (q_top is None or self.path_clear(q_top, q)):
+                plan = ('direct', rot, [q])
+                break
+        if plan is None and q_top is not None:
+            for rot, q in sorted(cands, key=lambda c: cost(q_top, c[1])):
+                if self.path_clear(q_top, q):
+                    plan = ('from the climb', rot, [q])
+                    break
+        if plan is None:
+            start = q_top if q_top is not None else q0
+            best = None
+            for rot, q in cands:
+                for dz in (0.04, 0.08, 0.12):
+                    qm = self.ik(above + np.array([0.0, 0.0, dz]), rot, q)
+                    if qm is None or not self.limits_ok(qm) or (not self.path_clear(start, qm)) or (not self.path_clear(qm, q)):
+                        continue
+                    c = cost(start, qm) + cost(qm, q)
+                    if best is None or c < best[0]:
+                        best = (c, rot, [qm, q])
+                    break
+            if best is not None:
+                plan = ('via a pose over the bore', best[1], best[2])
+        self.mark(f"flat press {name}: head top z {top[2]:.4f}, depth {1000 * depth:.1f} mm, hold {hold}, {(plan[0] if plan else 'move()')}")
+        self.held = None
+        self.grip = CLOSED
+        if plan is None:
+            rot = cands[0][0]
+            yield from self.move(above, rot)
+        else:
+            kind, rot, qs = plan
+            if kind == 'direct' and pend is not None:
+                yield from self._merge_into(lambda: self.move_q(qs[0]), None)
+            else:
+                for qq in qs:
+                    yield from self.move_q(qq)
+        yield from self.line(np.array([top[0], top[1], top[2] + FLAT_PRESS_TIP + 0.003]), rot, 0.004)
+        yield from Expert.settle(self, 8)
+        yield from self.line(np.array([top[0], top[1], top[2] + FLAT_PRESS_TIP - depth]), rot, 0.001)
+        for _ in range(hold):
+            yield from self._emit(np.zeros(6), self.grip)
+        yield from self.line(above + np.array([0.0, 0.0, 0.01]), rot, self.p.retreat_speed)
 
     def _hole_release_dz(self, goal, seated_pos: np.ndarray) -> list[float]:
         low = list(self.p.release_hole)

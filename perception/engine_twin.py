@@ -735,7 +735,7 @@ class EngineTwinPlanner:
         ex, env = (self.expert, self.twin.env)
         xy = np.asarray(xy, float)[:2]
         rot = E._top_down(ex._yaw_near(yaw))
-        if os.environ.get('RC_YAW_JOINT', '1') == '1':
+        if os.environ.get('RC_YAW_JOINT', '0') == '1':
             best = None
             for cand in (rot, E._top_down(ex._yaw_near(yaw) + math.pi)):
                 z = ex.reachable_z(xy, cand)
