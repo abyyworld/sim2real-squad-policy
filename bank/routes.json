@@ -22,7 +22,8 @@
    "RC_REAL_MODE": "auto"
   },
   "bolt_and_nut_to_fixture": {
-   "RC_REAL_MODE": "auto"
+   "RC_REAL_MODE": "auto",
+   "RC_FLAT_PRESS": "0"
   }
  },
  "fallback": {
