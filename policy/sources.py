@@ -358,7 +358,7 @@ def text_targets(parts: list, instruction: str | None, tray_xy=None, fixture_xy=
     for i, p in enumerate(parts):
         m = re.match('(bolt|nut|washer)_m(\\d+)', str(p.kit_id))
         if m:
-            found.append(Part(str(i), m.group(1), int(m.group(2)), tuple(np.asarray(p.pos, float)[:2])))
+            found.append(Part(str(i), m.group(1), int(m.group(2)), tuple(np.asarray(p.pos, float)[:2]), getattr(p, 'state', '')))
     out = []
     for g in goals_from_text(instruction or '', found, tray_xy=tray_xy, fixture_xy=fixture_xy):
         if not g.seat and (not (g.on and PLAN_ON_GOALS)):

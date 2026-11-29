@@ -984,8 +984,12 @@ class TwinPlanner:
 
     def _read(self, names: list) -> tuple:
         from types import SimpleNamespace
-        scene = self.scene
-        parts = [SimpleNamespace(kit_id=scene._parts[n][0].part_id, pos=scene._parts[n][1].tolist(), conf=scene._conf.get(n, 1.0), confirmed=n in self._seen) for n in names]
+        from .scene import part_state
+        parts = []
+        for name in names:
+            part, pos, rotation = self.scene._parts[name]
+            state = part_state(part.part_id, rotation[:, 0]) if part.shape == 'bolt' else ''
+            parts.append(SimpleNamespace(kit_id=part.part_id, pos=pos.tolist(), state=state, conf=self.scene._conf.get(name, 1.0), confirmed=name in self._seen))
         return (self._reread(parts), parts)
 
     def _replan_goals(self) -> None:

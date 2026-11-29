@@ -418,6 +418,9 @@ class EngineTwinPlanner:
         self._survey_lost = False
         self._nadir_xy: list = []
         self._deferred: set = set()
+        self._widened: set = set()
+        self._blind: set = set()
+        self.safe_pick = os.environ.get('RC_SAFE_PICK', '1') not in ('0', 'off', 'no')
         self._close_looks = 0
         self.survey_when = (os.environ.get('RC_TWIN_SURVEY') or 'missing').lower()
         self._pocket_nuts: list = []
@@ -477,6 +480,9 @@ class EngineTwinPlanner:
                         yield from self._checked(self._identify())
                 while self.todo:
                     goal = self.todo[0]
+                    z = float(self.twin.env.part_pose(goal.part)[0][2]) if goal.part in self.twin.kit_of else 0.0
+                    if z < -0.02:
+                        raise _Diverged(f'{goal.part} is {1000 * -z:.0f} mm below the table in the twin')
                     feed = _Feed([goal])
                     self.expert = Expert(self.twin.env, scene=_FedScene(self.twin.env, feed))
                     self._seen = 0
@@ -506,6 +512,13 @@ class EngineTwinPlanner:
                             yield (LOOK, goal.part)
                         self._look_xy.pop(goal.part, None)
                         if self._absent:
+                            continue
+                        if self.safe_pick and goal.part in self._blind:
+                            self._blind.discard(goal.part)
+                            if self.replans < self.MAX_REPLANS:
+                                raise _Diverged(f'nothing seen where the twin has {goal.part}: estimating again, no blind pick')
+                            _log(f'action {self.steps}: {goal.part} -> {goal.seat or goal.on}: nothing seen there; goal left')
+                            self.todo.pop(0)
                             continue
                         if not was_up and goal.part in self.twin.kit_of and self._upright(goal.part) and (goal.part not in self._stood):
                             self._stood.add(goal.part)
@@ -662,6 +675,13 @@ class EngineTwinPlanner:
             return True
         if not (goal.seat == 'tray' and (not goal.pose)):
             return True
+        est_p = self.twin.est_parts.get(goal.part)
+        try:
+            far = not self._home_sees(self.twin.env.part_pose(goal.part)[0][:2])
+        except Exception:
+            far = False
+        if far or getattr(est_p, 'guess', False):
+            return True
         env = self.twin.env
         part = env.task.part(goal.part).part
         _, R = env.part_pose(goal.part)
@@ -709,10 +729,19 @@ class EngineTwinPlanner:
         ex, env = (self.expert, self.twin.env)
         xy = np.asarray(xy, float)[:2]
         rot = E._top_down(ex._yaw_near(yaw))
-        z = ex.reachable_z(xy, rot)
-        if z is None:
-            return False
-        q1 = next((q for q in (ex.ik(np.array([xy[0], xy[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
+        q1 = None
+        for back in (0.0,) if strict else (0.0, 0.01, 0.02, 0.03, 0.04, 0.05):
+            r = float(np.linalg.norm(xy))
+            p0 = xy * (1.0 - back / r) if r > back + 0.1 else xy
+            z = ex.reachable_z(p0, rot)
+            if z is None:
+                continue
+            q1 = next((q for q in (ex.ik(np.array([p0[0], p0[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
+            if q1 is not None:
+                if back:
+                    _log(f'action {self.steps}: look from {1000 * back:.0f} mm nearer the base (reach edge)')
+                xy = p0
+                break
         if q1 is None:
             return False
         off = wrist_camera(q1).pos[:2] - xy
@@ -1226,11 +1255,11 @@ class EngineTwinPlanner:
             est_p = tw.est_parts.get(name)
             if m is not None and m.get('kit_id') and (m['kit_id'] != tw.kit_of[name]) and self._network_detector():
                 other = m['kit_id'].split('_')[0] != tw.kit_of[name].split('_')[0]
-                sure = est_p is not None and (not getattr(est_p, 'guess', False)) and (float(getattr(est_p, 'conf', 0.0)) >= 0.93)
+                sure = est_p is not None and (not getattr(est_p, 'guess', False)) and (float(getattr(est_p, 'conf', 0.0)) >= 0.93) and self._home_sees(np.asarray(est_p.pos, float)[:2])
                 if other or sure:
                     why.append(f"blob says {m['kit_id']}, kept {tw.kit_of[name]} ({('family' if other else 'network sure')})")
                     m.pop('kit_id', None)
-            if nut_turn and m is not None and (net is not None) and (n_conf >= 0.9) and (net.get('state') in ('flat', 'on_edge')) and (net['state'] != m['state']) and (np.linalg.norm(np.asarray(net['pos'][:2]) - np.asarray(m['pos'][:2])) < 0.03):
+            if nut_turn and m is not None and (net is not None) and (n_conf >= 0.9) and (net.get('state') in ('flat', 'on_edge')) and (net.get('state_from') == 'faces') and (net['state'] != m['state']) and (np.linalg.norm(np.asarray(net['pos'][:2]) - np.asarray(m['pos'][:2])) < 0.03):
                 m = {'pos': [float(v) for v in net['pos']], 'axis': [float(v) for v in (n_axis if np.linalg.norm(n_axis) > 0.5 else R[:, 2])], 'state': net['state'], 'blob_mm': m.get('blob_mm', [0.0, 0.0]), 'shift_mm': round(1000 * float(np.linalg.norm(np.asarray(net['pos'][:2]) - pos[:2])), 1), 'head_from': 'network state'}
             if net is not None and m is not None and (m['state'] == 'lying') and (n_conf >= 0.8) and (np.linalg.norm(n_axis[:2]) > 0.5) and (float(np.asarray(m['axis'][:2]) @ n_axis[:2]) < 0.0):
                 ends = [v for v in m.get('w_ends_loose') or m.get('w_ends') or [] if v]
@@ -1276,6 +1305,14 @@ class EngineTwinPlanner:
                     return
                 m = None
                 why.append('size change not applied')
+            if m is None and (not self._home_sees(pos[:2]) or getattr(est_p, 'guess', False)) and (name not in self._widened):
+                self._widened.add(name)
+                why2: list = []
+                m2 = measure_part(decode_image(obs['images']['wrist']), obs['proprio']['joint_pos'], tw.kit_of[name], dims, pos[:2], state, axis_hint=R[:, 0], why=why2, max_shift=0.15)
+                others = [np.asarray(env.part_pose(n)[0][:2], float) for n in tw.kit_of if n != name]
+                if m2 is not None and (not m2.get('kit_id')) and all((np.linalg.norm(np.asarray(m2['pos'][:2]) - o) > 0.03 for o in others)):
+                    _log(f"action {self.steps}: look at {name}: not where it was believed; found {m2['shift_mm']:.0f} mm away (wide search)")
+                    m = m2
             if m is None:
                 twice = sum((1 for k in tw.kit_of.values() if k == tw.kit_of[name])) > 1
                 nothing = bool(why) and all(('no blob' in w for w in why))
@@ -1283,6 +1320,8 @@ class EngineTwinPlanner:
                 if (nothing or twice or missed) and self._drop_part(name, obs):
                     self._absent = True
                     return
+                if nothing:
+                    self._blind.add(name)
                 _log(f"action {self.steps}: look at {name}: kept the estimate ({'; '.join(why[-2:])})")
                 return
             p = type('Measured', (), {})()
@@ -1413,6 +1452,14 @@ class EngineTwinPlanner:
             return
         try:
             new = EngineTwin(est, pr['joint_pos'], float(pr.get('gripper', 1.0)), instruction=self.instruction)
+            if self.safe_pick and new.fallback:
+                done_kits: dict = {}
+                for k, _ in self._delivered:
+                    done_kits[k] = done_kits.get(k, 0) + 1
+                bad = {name for _, name in new.fallback if done_kits.get(new.kit_of[name], 0) >= sum((1 for k in new.kit_of.values() if k == new.kit_of[name]))}
+                if bad:
+                    _log(f'rebuild: no goal for {sorted(bad)}: parts of a class already placed')
+                    new.task = new.tt.TableTask('twin', '', new.task.parts, tuple((g for g in new.task.goals if g.part not in bad)))
             if not new.task.goals:
                 raise RuntimeError('no goal of the remaining targets can be built')
             self.twin = new

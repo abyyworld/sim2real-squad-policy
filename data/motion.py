@@ -772,7 +772,7 @@ class FastExpert(Expert):
                 return
             self.grip = float(g)
             yield from self._step(tgt - np.asarray(self.real.target, float), g)
-LEAN_DEFAULTS = {'preopen': True, 'settle_stall': True, 'brisk_lift': False, 'lift_turn': False, 'merge_retreat': False, 'merge_same': True, 'expert': {'joint_speed': 0.046, 'pre_place_offset': 0.05}}
+LEAN_DEFAULTS = {'preopen': True, 'settle_stall': True, 'brisk_lift': False, 'lift_turn': False, 'merge_retreat': False, 'merge_same': True, 'tray_fast': True, 'tray_release': 0.04, 'tray_open_steps': 4, 'expert': {'joint_speed': 0.046, 'pre_place_offset': 0.05}}
 _ANNOUNCED: set = set()
 
 def _announce(line: str) -> None:
@@ -781,7 +781,7 @@ def _announce(line: str) -> None:
         print(f'[sim2real] motion: {line}', flush=True)
 
 def lean_banner(lean: dict, p) -> str:
-    cuts = [text for text, on in (('fingers open on the way', lean['preopen']), ('settle ends on a stalled lag', lean['settle_stall']), ('brisk lift', lean['brisk_lift']), ('lift merged into the transfer' + ('' if lean['merge_same'] else ' (any pose)'), lean['lift_turn']), ('retreat merged into the next move', lean['merge_retreat'])) if on]
+    cuts = [text for text, on in (('fingers open on the way', lean['preopen']), (f"tray fast (release {lean['tray_release']:g} m, open {lean['tray_open_steps']} steps)", lean['tray_fast']), ('settle ends on a stalled lag', lean['settle_stall']), ('brisk lift', lean['brisk_lift']), ('lift merged into the transfer' + ('' if lean['merge_same'] else ' (any pose)'), lean['lift_turn']), ('retreat merged into the next move', lean['merge_retreat'])) if on]
     return f"lean (joint_speed {p.joint_speed:g}, slow zone {p.pre_place_offset:g} m, transfer height {p.transit_z:g} m; {', '.join(cuts) or 'no dead-time cuts'})"
 
 def lean_params(src=None) -> dict:
@@ -795,9 +795,14 @@ def lean_params(src=None) -> dict:
         if k == 'expert':
             p['expert'].update(v)
         elif k in LEAN_DEFAULTS:
-            p[k] = bool(v)
+            p[k] = type(LEAN_DEFAULTS[k])(v)
         else:
             p['expert'][k] = v
+    flag = os.environ.get('RC_TRAY_FAST', '').strip().lower()
+    if flag in ('1', 'on', 'yes', 'true'):
+        p['tray_fast'] = True
+    elif flag in ('0', 'off', 'no', 'false'):
+        p['tray_fast'] = False
     return p
 
 class _Captured(Exception):
@@ -1066,6 +1071,31 @@ class LeanExpert(Expert):
             return
         yield from self._lift_plain(xy, rot)
 
+    def place_lying(self, name: str, target_pos: np.ndarray, target_axis_yaw: float) -> Iterator[dict]:
+        if not self.lean['tray_fast']:
+            yield from super().place_lying(name, target_pos, target_axis_yaw)
+            return
+        yield from self._drain()
+        palm, prot = self.fk(self.env.target)
+        r_rel, rel = self._held_rel(name)
+        rot = prot @ r_rel
+        palm_yaw_now = math.atan2(prot[1, 1], prot[0, 1])
+        axis_yaw_now = math.atan2(rot[1, 0], rot[0, 0])
+        yaw = self._yaw_near(palm_yaw_now + _ex._wrap(target_axis_yaw - axis_yaw_now))
+        rot_t = _top_down(yaw)
+        drop_z = float(target_pos[2]) + self.lean['tray_release']
+        palm_target = np.array([target_pos[0], target_pos[1], drop_z]) - rot_t @ rel
+        palm_target[2] = drop_z - (rot_t @ rel)[2]
+        over = palm_target.copy()
+        over[2] = self.p.transit_z
+        self.mark(f'tray fast {name}')
+        yield from self.move(over, rot_t)
+        yield from self.line(palm_target, rot_t, self.p.approach_speed)
+        self.grip = OPEN
+        for _ in range(int(self.lean['tray_open_steps'])):
+            yield from self._emit(np.zeros(6), self.grip)
+        yield from self.line(over, rot_t, self.p.retreat_speed)
+
     def _lift_plain(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
         thin = True
         if self.lean['brisk_lift'] and self.held:
@@ -1079,5 +1109,25 @@ class LeanExpert(Expert):
         p0, _ = self.fk(self.env.target)
         yield from self.line(np.array([xy[0], xy[1], p0[2] + 0.01]), rot, self.p.near_speed)
         yield from self.line(np.array([xy[0], xy[1], self.reachable_z(xy, rot) or p0[2] + 0.04]), rot, self.p.lift_speed)
-if os.environ.get('RC_MOTION', '').strip().lower() == 'lean':
+
+class HybridExpert:
+
+    def __new__(cls, env, scene=None, trust_planned_grasp: bool=False, params=None, motion=None):
+        goals = []
+        try:
+            goals = list(getattr(getattr(scene, 'goals', None), 'goals', []) or [])
+            nut = any((scene.part_spec(g.part).shape == 'nut' for g in goals))
+        except Exception:
+            nut = True
+        if nut or not goals:
+            ex = LeanExpert(env, scene, trust_planned_grasp, params)
+        else:
+            ex = _FastExpert(env, scene, trust_planned_grasp, params, motion)
+        _announce('hybrid (FastExpert for every goal but a nut; LeanExpert for nuts and surveys)')
+        return ex
+_FastExpert = FastExpert
+_mode = os.environ.get('RC_MOTION', '').strip().lower()
+if _mode == 'lean':
     FastExpert = LeanExpert
+elif _mode == 'hybrid':
+    FastExpert = HybridExpert

@@ -11,6 +11,7 @@ class Part:
     kind: str
     size: int
     xy: tuple | None = None
+    state: str = ''
 
 @dataclass(frozen=True)
 class Goal:
@@ -48,7 +49,7 @@ _OF = f'\\bthe (?:{_SIZEW})(?: one)? of the (?:(?:{_ADJ}) )*(?:bolt|nut|washer)s
 _HOLE_W = '(?:holes?|bores?)'
 _POCKET_W = '(?:pockets?|recess(?:es)?|sockets?)'
 _SEAT_W = f'(?:hex |hexagonal )?(?:{_HOLE_W}|{_POCKET_W})'
-_TOKENS = [('BREAK', '[.;]'), ('SIZED_HOLE', f'\\b{_HOLE_W} (?:(?:that|which) is )?sized (?:for|to fit) (?:the |a )?(?:(?P<bolt_qual>{_SIZEW}|#\\d\\d) )?(?:bolt\\b|(?:one )?of the (?:two|three) bolts\\b)'), ('SEAT_OF', f"{_SEAT_W} (?:that (?:matches|fits)|for|of|matching) (?P<so1>(?:the )(?:(?:{_ADJ}) )*(?:bolt|nut))\\b(?:'s size)?|(?P<so2>(?:the )?(?:(?:{_ADJ}) )*(?:bolt|nut))'s (?:matching |own )?{_SEAT_W}"), ('SEAT_SIZE', f'#(?P<ss>\\d\\d) {_SEAT_W}'), ('SEAT_RANK', f'\\b(?P<sr>{_SIZEW})(?: of the (?:two|three))? (?P<srk>{_SEAT_W})'), ('SAME_SEAT', f'\\b(?:that|the same) {_SEAT_W}'), ('THROUGH', "\\bthrough (?:it\\b|(?:the |that )?(?:#\\d\\d )?washer(?:'s \\w+)?)"), ('ON', f"\\b(?:on top of|onto|on|over|around|down) (?P<on>(?:the |that )(?:(?:{_ADJ}) )*bolt)\\b(?!'s (?:matching |own )?hole)(?:'s shank)?|\\bbolt's shank"), ('STAND', '\\bstand\\b'), ('STANDING', '\\b(?:standing|stands|stood|upright|vertically|vertical|on its head|head[- ]down|head at the bottom|head (?:facing |pointing )?down(?:wards?)?|on end|thread(?:s|ed end)?(?: pointing| facing)? up(?:wards?)?|shank up)\\b'), ('TRAY', '\\btray\\b'), ('POCKET', f'\\b(?:hex |hexagonal )?{_POCKET_W}\\b'), ('HOLE', f'\\b{_HOLE_W}\\b'), ('OF', _OF), ('ALL', '\\b(?:both|all|the two|the three)(?: of)?(?: the)?(?: two| three)? (?P<allk>bolt|nut|washer|part|piece|fastener)s\\b|\\b(?:each|every)(?: of the)?(?: two| three)? (?P<allk1>bolt|nut|washer)s?\\b|\\beverything\\b'), ('BARE_NUM', '\\bthe #(?P<bn>\\d\\d)\\b(?! (?:bolt|nut|washer|hole|bore|pocket|hex))'), ('SUBJ', f'\\b{_NP}')]
+_TOKENS = [('BREAK', '[.;]'), ('SIZED_HOLE', f'\\b{_HOLE_W} (?:(?:that|which) is )?sized (?:for|to fit) (?:the |a )?(?:(?P<bolt_qual>{_SIZEW}|#\\d\\d) )?(?:bolt\\b|(?:one )?of the (?:two|three) bolts\\b)'), ('SEAT_OF', f"{_SEAT_W} (?:that (?:matches|fits)|for|of|matching) (?P<so1>(?:the )(?:(?:{_ADJ}) )*(?:bolt|nut))\\b(?:'s size)?|(?P<so2>(?:the )?(?:(?:{_ADJ}) )*(?:bolt|nut))'s (?:matching |own )?{_SEAT_W}"), ('SEAT_SIZE', f'#(?P<ss>\\d\\d) {_SEAT_W}'), ('SEAT_RANK', f'\\b(?P<sr>{_SIZEW})(?: of the (?:two|three))? (?P<srk>{_SEAT_W})'), ('SAME_SEAT', f'\\b(?:that|the same) {_SEAT_W}'), ('THROUGH', "\\bthrough (?:it\\b|(?:the |that )?(?:#\\d\\d )?washer(?:'s \\w+)?)"), ('ON', f"\\b(?:on top of|onto|on|over|around|down) (?P<on>(?:the |that )(?:(?:{_ADJ}|vertical) )*bolt)\\b(?!'s (?:matching |own )?hole)(?:'s shank)?(?: (?:that|which) (?:stands(?: upright)?|is (?:standing|upright|vertical)))?|\\bbolt's shank"), ('STAND', '\\bstand\\b'), ('STANDING', '\\b(?:standing|stands|stood|upright|vertically|vertical|on its head|head[- ]down|head at the bottom|head (?:facing |pointing )?down(?:wards?)?|on end|thread(?:s|ed end)?(?: pointing| facing)? up(?:wards?)?|shank up)\\b'), ('TRAY', '\\btray\\b'), ('POCKET', f'\\b(?:hex |hexagonal )?{_POCKET_W}\\b'), ('HOLE', f'\\b{_HOLE_W}\\b'), ('OF', _OF), ('ALL', '\\b(?:both|all|the two|the three)(?: of)?(?: the)?(?: two| three)? (?P<allk>bolt|nut|washer|part|piece|fastener)s\\b|\\b(?:each|every)(?: of the)?(?: two| three)? (?P<allk1>bolt|nut|washer)s?\\b|\\beverything\\b'), ('BARE_NUM', '\\bthe #(?P<bn>\\d\\d)\\b(?! (?:bolt|nut|washer|hole|bore|pocket|hex))'), ('SUBJ', f'\\b{_NP}')]
 _RX = re.compile('|'.join((f'(?P<{name}>{rx})' for name, rx in _TOKENS)))
 _NEG_PRE = re.compile("\\b(?:do not|don't|dont|never|not|without|except|ignore|ignoring|leave|leaving|keep|avoid|instead of|rather than|other than|neither|nor)\\b")
 _NEG_POST = re.compile('\\b(?:stays?|remains?|alone|untouched|where (?:it is|they are)|on the table|in place|as (?:it is|they are))\\b')
@@ -226,6 +227,23 @@ def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None=Non
         return cands
     _AMBIG.add(min(cands, key=lambda p: p.size).pid)
     return [min(cands, key=lambda p: p.size)]
+_WASHER_SUPPORTS = {12: (), 16: (16,), 20: (16,), 33: (24, 30)}
+
+def _washer_support(parts: list[Part], targets: list[Part], quals: list[str], seen: set) -> Part:
+    bolts = _kit(parts, 'bolt')
+    size = next((int(q[1:]) for q in quals if q.startswith('#')), None)
+    if size is not None:
+        bolts = [b for b in bolts if b.size == size]
+    elif quals:
+        bolts = _pick(parts, 'bolt', quals, seen=seen)
+    for washer in targets:
+        if washer.kind == 'washer' and washer.size in _WASHER_SUPPORTS:
+            bolts = [b for b in bolts if b.size in _WASHER_SUPPORTS[washer.size]]
+    if len(bolts) > 1:
+        bolts = [b for b in bolts if b.state in ('standing', 'head_down')]
+    if len(bolts) != 1:
+        raise _Unsure
+    return bolts[0]
 _AMBIG: set[str] = set()
 
 def goals_from_text(instruction: str, parts: list[Part], tray_xy: tuple | None=None, fixture_xy: tuple | None=None) -> list[Goal]:
@@ -382,6 +400,9 @@ def _parse(instruction: str, parts: list[Part], fixture_xy=None) -> list[Goal]:
             if words[0] in ('that', 'this') and (not quals) and refs.get(noun):
                 subject([refs[noun]], pos)
                 continue
+            if words[0] == 'the' and (not quals) and refs.get(noun) and (len(_kit(parts, noun)) > 1) and (tok.strip() == f'the {noun}'):
+                subject([refs[noun]], pos)
+                continue
             near = None
             nr = re.search('(nearer|nearest|closer|closest|farther|further|farthest|furthest)(?: to| from)? the (tray|robot|arm|fixture)$', tok)
             if nr:
@@ -489,13 +510,8 @@ def _parse(instruction: str, parts: list[Part], fixture_xy=None) -> list[Goal]:
                     state['kind'] = 'bolt'
                     subject(_pick(parts, 'bolt', quals, None, seen), pos)
                 continue
-            quals = [w for w in (m.group('on') or 'the bolt').split()[1:-1] if w not in ('standing', 'upright')]
-            bolts = _pick(parts, 'bolt', quals, None, seen)
-            if not bolts:
-                continue
-            b = bolts[0]
-            if not quals and len(_kit(parts, 'bolt')) > 1:
-                b = _kit(parts, 'bolt')[0]
+            quals = [q for q in (m.group('on') or 'the bolt').split()[1:-1] if q not in ('standing', 'upright', 'vertical')]
+            b = _washer_support(parts, targets, quals, seen)
             refs['bolt'] = b
             fn = lambda p: Goal(p.pid, '', '', b.pid) if p.kind == 'washer' else None
         if not assign(targets, fn, named):
@@ -563,17 +579,17 @@ def _reorder(text: str, order: list[str], where: dict, by_id: dict, parts: list[
 def is_ordered(instruction: str) -> bool:
     return bool(re.search('\\bthen\\b|\\bfirst\\b|\\bafter\\b', (instruction or '').lower()))
 
-def _kit_part(i: int, kit_id: str, pos=None) -> Part | None:
+def _kit_part(i: int, kit_id: str, pos=None, state='') -> Part | None:
     m = re.match('(bolt|nut|washer)_m(\\d+)', kit_id or '')
     if not m:
         return None
     xy = (float(pos[0]), float(pos[1])) if pos is not None and len(pos) >= 2 else None
-    return Part(f'{i}', m.group(1), int(m.group(2)), xy)
+    return Part(f'{i}', m.group(1), int(m.group(2)), xy, state)
 
 def targets_from_text(instruction: str, parts) -> list[dict]:
     plist, kit_of = ([], {})
     for i, p in enumerate(parts or []):
-        kp = _kit_part(i, getattr(p, 'kit_id', None) or (p.get('kit_id') if isinstance(p, dict) else None), getattr(p, 'pos', None) if not isinstance(p, dict) else p.get('pos'))
+        kp = _kit_part(i, getattr(p, 'kit_id', None) or (p.get('kit_id') if isinstance(p, dict) else None), getattr(p, 'pos', None) if not isinstance(p, dict) else p.get('pos'), getattr(p, 'state', '') if not isinstance(p, dict) else p.get('state', ''))
         if kp is not None:
             plist.append(kp)
             kit_of[kp.pid] = p.kit_id if not isinstance(p, dict) else p['kit_id']
