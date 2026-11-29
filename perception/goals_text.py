@@ -17,6 +17,7 @@ clutter) get no goal. Returns [] when the text names nothing it understands.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -29,7 +30,7 @@ class Part:
     pid: str  # the policy's id for the detected part
     kind: str  # "bolt" | "nut" | "washer"
     size: int  # metric size: 16 for M16x50, 30 for a nut M30, 33 for washer M33 (its bolt size is 30)
-    xy: tuple | None = None  # table position, only used for "nearer the tray"
+    xy: tuple | None = None  # table position in the robot base frame
 
 
 @dataclass(frozen=True)
@@ -71,10 +72,10 @@ _SUPER = {"smallest", "shortest", "largest", "biggest", "longest"}
 _SIZEW = "|".join(sorted(_SMALL | _LARGE | _MIDDLE, key=len, reverse=True))
 _KIT_MIN = {"bolt": 0, "nut": 22, "washer": 28}  # smaller nuts and washers are clutter (RULES.md), never named
 
-_ADJ = rf"(?:{_SIZEW}|#\d\d|other|remaining|standing|upright|lying|two|three|hex|same|single|kit)"
+_ADJ = rf"(?:{_SIZEW}|leftmost|rightmost|#\d\d|other|remaining|standing|upright|lying|two|three|hex|same|single|kit)"
 _NOUN = r"(?:bolt|nut|washer|part|piece|fastener|one)s?"
 _NEAR = (r"(?:(?: that is| which is| lying| sitting)? (nearer|nearest|closer|closest|farther|further|farthest|furthest)"
-         r"(?: to| from)? the (tray|robot|arm))?")
+         r"(?: to| from)? the (tray|robot|arm|fixture))?")
 _NP = (rf"(?:(?:the|that|this|each|every|a) )?(?:(?:{_ADJ}) )*{_NOUN}\b(?!'s (?:size|shank|head|thread|opening|hole))"
        rf"{_NEAR}")
 _OF = (rf"\bthe (?:{_SIZEW})(?: one)? of the (?:(?:{_ADJ}) )*(?:bolt|nut|washer)s\b")
@@ -129,6 +130,10 @@ they thin this those thread threaded though three thus tip to top touch two unde
 were what when where which while whole will with within without you your big mid then them other others washed
 rocket socket packet lager first fist long large tray trays""".split()) - {"lager"}
 _PRE = [(r"[’`]", "'"), (r"\bit's head\b", "its head"), (r"\bin to\b", "into"), (r"\bthru\b", "through"),
+        (r"\b(left|right)[- ]most\b", r"\1most"),
+        (r"\b(bolt|nut|washer) (?:that is |which is )?(?:furthest|farthest) (?:to the )?(left|right)\b",
+         r"\2most \1"),
+        (r"\bthe (?:cent(?:re|er) of the fixture|fixture's cent(?:re|er))\b", "the fixture"),
         (r"\bsecond[- ](largest|smallest)\b", r"second-\1"), (r"\bmid sized\b", "mid-sized"),
         (r"\bm ?(\d\d)(?:x\d+)?\b", r"#\1"), (r"\b(\d\d)[ -]?mm\b", r"#\1"), (r"\bthe (\d\d)\b(?! ?(?:cm|s\b|sec|deg|%))", r"the #\1"),
         (r"\b(in|into|to) the try\b", r"\1 the tray"), (r", than\b", ", then"), (r"\bthe to\b", "the two"),
@@ -266,12 +271,42 @@ def _nearest(cands: list[Part], word: str, ref: str) -> list[Part]:
     return [ranked[0]]
 
 
-def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None = None, seen: set | None = None) -> list[Part]:
+def _spatial_pick(parts: list[Part], kind: str, side: str | None, far: bool, fixture_xy,
+                  size: int | None) -> list[Part]:
+    """Rank detected instances, including same-kind clutter. A lone detection cannot prove an extreme."""
+    peers = [p for p in parts if p.kind == kind and (size is None or p.size == size)]
+    if len(peers) < 2 or any(p.xy is None or len(p.xy) != 2 or not all(map(math.isfinite, p.xy)) for p in peers):
+        raise _Unsure
+    if side:
+        # Robot base frame: looking across the table along +X, +Y is left.
+        ranks = [(p.xy[1], p) for p in peers]
+        descending = side == "leftmost"
+    else:
+        if fixture_xy is None or len(fixture_xy) < 2 or not all(map(math.isfinite, fixture_xy[:2])):
+            raise _Unsure
+        ranks = [(math.dist(p.xy, fixture_xy[:2]), p) for p in peers]
+        descending = far
+    ranks.sort(key=lambda pair: pair[0], reverse=descending)
+    best, part = ranks[0]
+    if abs(best - ranks[1][0]) <= NEAR_MARGIN or part.size < _KIT_MIN[kind]:
+        raise _Unsure
+    return [part]
+
+
+def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None = None, seen: set | None = None, fixture_xy=None) -> list[Part]:
     """The part(s) a noun phrase names. `quals`: its adjectives; `near`: (word, tray|robot); `seen`: pids named so far."""
     cands = _kit(parts, kind)
     if not cands:
         return []
     num = next((int(q[1:]) for q in quals if q.startswith("#")), None)
+    sides = [q for q in quals if q in ("leftmost", "rightmost")]
+    fixture_distance = near and near[1] == "fixture"
+    if sides or fixture_distance:
+        if len(sides) > 1 or (sides and near) or any(
+                q not in ("leftmost", "rightmost", "hex") and not q.startswith("#") for q in quals):
+            raise _Unsure
+        return _spatial_pick(parts, kind, sides[0] if sides else None,
+                             bool(near and near[0].startswith(("far", "fur"))), fixture_xy, num)
     if num is not None:
         hit = [p for p in parts if p.kind == kind and (p.size == num or (kind == "washer" and bolt_size_of_washer(p.size) == num))]
         if len(hit) != 1:
@@ -311,20 +346,28 @@ def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None = N
 _AMBIG: set[str] = set()
 
 
-def goals_from_text(instruction: str, parts: list[Part], tray_xy: tuple | None = None) -> list[Goal]:
+def goals_from_text(instruction: str, parts: list[Part], tray_xy: tuple | None = None,
+                    fixture_xy: tuple | None = None) -> list[Goal]:
     """The instruction's goals in execution order. [] when the text names nothing the rules are sure about
     (the policy then falls back to the goal images): a wrong goal loses the repetition, an empty list does not.
     `tray_xy`: the PERCEIVED tray centre (the fixture moves +-4-6 cm; "nearer the tray" uses the real tray)."""
     _AMBIG.clear()
     _TRAY_NOW[0] = tuple(tray_xy[:2]) if tray_xy is not None else TRAY_XY
     try:
-        return _parse(instruction, list(parts or []))
+        return _parse(instruction, list(parts or []), fixture_xy)
     except _Unsure:
         return []
 
 
-def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
+def _parse(instruction: str, parts: list[Part], fixture_xy=None) -> list[Goal]:
     text = _ranked_names(_strip_negations(_normalise(instruction)), parts)
+    if re.search(r"\b(?:leftmost|rightmost)\b", text) and re.search(
+            r"\b(?:camera|image|viewer|operator|photograph|screen|my|your)\b|"
+            r"\b(?:viewed|seen) from the fixture|\bfrom the fixture's (?:view|perspective)", text):
+        raise _Unsure  # these frames do not specify robot-base left and right
+    if re.search(r"\b(?:nearest|closest|nearer|closer|farthest|furthest|farther|further) "
+                 r"(?:to |from )?the fixture(?:'s| (?:edge|corner|side|hole|bore|wall))", text):
+        raise _Unsure
     if re.search(r"\b(?:remove|unscrew|swap|out of)\b", text):
         raise _Unsure  # taking parts OUT of seats: not a placement these rules know
     by_id = {p.pid: p for p in parts}
@@ -471,16 +514,16 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
             if words[0] in ("that", "this") and not quals and refs.get(noun):
                 subject([refs[noun]], pos)
                 continue
-            near = (m.group(m.lastindex - 1), m.group(m.lastindex)) if False else None
-            nr = re.search(r"(nearer|nearest|closer|closest|farther|further|farthest|furthest)(?: to| from)? the (tray|robot|arm)$", tok)
+            near = None
+            nr = re.search(r"(nearer|nearest|closer|closest|farther|further|farthest|furthest)(?: to| from)? the (tray|robot|arm|fixture)$", tok)
             if nr:
-                near = (nr.group(1), "tray" if nr.group(2) == "tray" else "robot")
+                near = (nr.group(1), nr.group(2))
             if plural and not quals and kind == "SUBJ":
                 picked = _kit(parts, noun)
                 if len(picked) > 2:
                     _AMBIG.update(p.pid for p in picked)
             else:
-                picked = _pick(parts, noun, quals, near, seen)
+                picked = _pick(parts, noun, quals, near, seen, fixture_xy)
             subject(picked, pos)
             continue
         targets = pending or last

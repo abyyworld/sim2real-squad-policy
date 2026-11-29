@@ -470,7 +470,7 @@ def estimate_scene(obs: dict[str, Any]):
 PLAN_ON_GOALS = False  # the engine twin sets this: it can plan a washer onto a standing bolt (seat "", on=<bolt>)
 
 
-def text_targets(parts: list, instruction: str | None, tray_xy=None) -> list[dict]:
+def text_targets(parts: list, instruction: str | None, tray_xy=None, fixture_xy=None) -> list[dict]:
     """Task 22: goals from the instruction text (perception/goals_text.py, 330/330 exact on all phrasings) ->
     targets [{kit_id, seat, pose, on, part_index, on_index, conf, source}] in the order the text names them.
     `part_index` / `on_index` point into `parts` (the exact part the text means); `on` is the base part's kit id
@@ -486,7 +486,7 @@ def text_targets(parts: list, instruction: str | None, tray_xy=None) -> list[dic
         if m:
             found.append(Part(str(i), m.group(1), int(m.group(2)), tuple(np.asarray(p.pos, float)[:2])))
     out = []
-    for g in goals_from_text(instruction or "", found, tray_xy=tray_xy):
+    for g in goals_from_text(instruction or "", found, tray_xy=tray_xy, fixture_xy=fixture_xy):
         if not g.seat and not (g.on and PLAN_ON_GOALS):  # washer-on-bolt: only the engine twin plans it
             continue
         t = {"kit_id": parts[int(g.part)].kit_id, "seat": g.seat, "conf": 1.0, "source": "text", "pose": g.pose,
@@ -508,14 +508,17 @@ def with_text_goals(scene, obs: dict[str, Any]):
     try:
         _relabel_missing_kind(scene.parts, instruction)
         tray = (getattr(scene, "seats", None) or {}).get("tray")  # perceived tray centre (fixture pose)
-        text = text_targets(scene.parts, obs.get("instruction"), tray_xy=tray[:2] if tray else None)
+        fixture = getattr(scene, "fixture", None) or {}
+        fixture_xy = None if fixture.get("nominal") or fixture.get("real_fallback") else fixture.get("pos")
+        text = text_targets(scene.parts, instruction, tray_xy=tray[:2] if tray else None, fixture_xy=fixture_xy)
     except Exception as exc:  # never lose the episode over the parser
         _log(f"text goals failed ({exc!r}); keeping the goal-image targets")
         return scene
     # For the arm twin's survey of uncertain parts (perception/twin.py): the same reading again, on the parts
     # as a close look has corrected them.
     scene.image_targets = image
-    scene.reread_goals = lambda parts: read_goals(parts, image, instruction, tray_xy=tray[:2] if tray else None)
+    scene.reread_goals = lambda parts: read_goals(parts, image, instruction, tray_xy=tray[:2] if tray else None,
+                                                  fixture_xy=fixture_xy)
     if not text and os.environ.get("RC_ORDER_VIEWS", "1") != "0":
         scene.targets = _order_like_text(list(scene.targets or []), instruction, scene.parts)  # views' goals, text order
     if text:
@@ -530,11 +533,11 @@ def with_text_goals(scene, obs: dict[str, Any]):
     return scene
 
 
-def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None) -> list[dict]:
+def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None, fixture_xy=None) -> list[dict]:
     """The targets for `parts` exactly as with_text_goals reads them (relabel, text, goal views); the goal-view
     targets when the text names nothing. `parts`: objects with kit_id and pos (kit_id may be relabelled in place)."""
     _relabel_missing_kind(parts, instruction)
-    text = text_targets(parts, instruction, tray_xy=tray_xy)
+    text = text_targets(parts, instruction, tray_xy=tray_xy, fixture_xy=fixture_xy)
     if not text:
         return _seats_from_views(parts, image, instruction)
     text = _views_win_where(_which_part_from_image(text, image, instruction, parts), image, instruction, parts)

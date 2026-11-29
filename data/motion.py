@@ -922,6 +922,12 @@ LEAN_DEFAULTS = {
     "preopen": True,  # open the fingers on the way to a part instead of standing still until they are open
     "settle_stall": True,  # a settle ends when the tracking error stops shrinking (the arm rests on a contact)
     "brisk_lift": False,  # the 4 cm gentle lift start only for thin parts (washers)
+    # Merged moves (Sun 00:52 board): a vertical move the expert makes before a joint move is folded into that joint
+    # move when the hand (and the part in it) stays MERGE_MARGIN off the table, the fixture and every other part all
+    # along it; otherwise the expert's own two moves, unchanged.
+    "lift_turn": False,  # the rest of a lift (above the gentle 4 cm) merges into the transfer that follows
+    "merge_retreat": False,  # the rise after a release (above the first pre_place_offset) merges into the next move
+    "merge_same": True,  # ... only when the expert, from the top of the vertical move, would choose the same goal
     # ExpertParams overrides. These two are the judged candidate (EXPERIMENTS M10, `lean46p5`: completions 105 = 105,
     # 0 stops, -41 steps at seed 7300): joint moves at 0.046 rad/step (the expert's 0.040; the clamp is 0.05) and the
     # 4 mm/step zone before a release 5 cm long instead of 7. NOT transit_z: 0.30 m drops parts in transit (M10 arm C),
@@ -945,7 +951,10 @@ def _announce(line: str) -> None:
 def lean_banner(lean: dict, p) -> str:
     cuts = [text for text, on in (("fingers open on the way", lean["preopen"]),
                                   ("settle ends on a stalled lag", lean["settle_stall"]),
-                                  ("brisk lift", lean["brisk_lift"])) if on]
+                                  ("brisk lift", lean["brisk_lift"]),
+                                  ("lift merged into the transfer" + ("" if lean["merge_same"] else " (any pose)"),
+                                   lean["lift_turn"]),
+                                  ("retreat merged into the next move", lean["merge_retreat"])) if on]
     return (f"lean (joint_speed {p.joint_speed:g}, slow zone {p.pre_place_offset:g} m, transfer height "
             f"{p.transit_z:g} m; {', '.join(cuts) or 'no dead-time cuts'})")
 
@@ -970,6 +979,14 @@ def lean_params(src=None) -> dict:
     return p
 
 
+class _Captured(Exception):
+    """A dry run of an expert routine reached its first joint move (LeanExpert._first_move)."""
+
+    def __init__(self, goal) -> None:
+        super().__init__("captured")
+        self.goal = np.asarray(goal, float).copy()
+
+
 class LeanExpert(Expert):
     """Komiljon's `Expert` with its dead time removed and nothing else changed: every move, speed, grasp and
     placement is the expert's own (step budget of the shipped path, Sun 00:03: a pick stood still 4-13 steps
@@ -989,11 +1006,20 @@ class LeanExpert(Expert):
                 setattr(ep, k, tuple(v) if isinstance(v, list) else type(getattr(ep, k))(v))
         super().__init__(env, scene, trust_planned_grasp, ep)
         self._preopened = False
+        self._dry = False  # a dry run (no actions): the first joint move raises _Captured
+        self._dry_marks: list = []
+        self._armed = False  # the next joint move is the merged one (checked): no deferred move is sent first
+        self._in_place = False
+        self.merges = {"lift": 0, "retreat": 0, "kept": 0}  # merged moves made, and deferred moves sent as they were
         _announce(lean_banner(self.lean, self.p))
 
     def settle(self, max_steps: int = 25) -> Iterator[dict]:
         """Hold still until the servo catches up, or until it has stopped catching up: a hand resting on a part
         or the tray floor keeps its lag for good, and waiting the cap out changes nothing but the step count."""
+        if self._dry:
+            return
+        if not self._armed:
+            yield from self._drain()
         if not self.lean["settle_stall"]:
             yield from super().settle(max_steps)
             return
@@ -1016,6 +1042,7 @@ class LeanExpert(Expert):
             self.grip = float(value)
             self._preopened = True
             return
+        yield from self._drain()
         if value == CLOSED and self._preopened:
             self._preopened = False
             last = self.gripper_opening()
@@ -1029,7 +1056,247 @@ class LeanExpert(Expert):
                 last = now
         yield from super().gripper(value, steps)
 
+    # ------------------------------------------------------------ merged moves
+    MERGE_MARGIN = 0.012  # m: hand and held part to the table and every other part, all along a merged move
+    FIXTURE_MARGIN = 0.005  # m: every robot geom and the held part to the fixture; the arm to the table and parts
+
+    def _deferred(self):
+        """The vertical move this expert (or the one before it, in the engine twin: one Expert per goal, same env)
+        has not sent yet: (kind "lift" | "retreat", pos, rot, speed, q_known). None when there is none, or when it
+        no longer starts where the hand is (a new episode on the same env, or something else moved the arm)."""
+        pend = getattr(self.env, "_lean_pending", None)
+        if pend is None:
+            return None
+        kind, pos, rot, speed, q_known, stamp = pend
+        now = getattr(self.env, "step_count", None)
+        p0, _ = self.fk(self.env.target)
+        if (now is not None and stamp is not None and now < stamp) or np.linalg.norm(pos[:2] - p0[:2]) > 2e-3 \
+                or pos[2] < p0[2] - 1e-4:
+            self._set_deferred(None)
+            return None
+        return kind, pos, rot, speed, q_known
+
+    def _set_deferred(self, value) -> None:
+        try:
+            self.env._lean_pending = None if value is None else (*value, getattr(self.env, "step_count", None))
+        except Exception:  # an env that takes no attributes: nothing is ever deferred
+            pass
+
+    def _drain(self) -> Iterator[dict]:
+        """Send the deferred vertical move now, exactly as the expert would have."""
+        pend = self._deferred()
+        if pend is None:
+            return
+        self._set_deferred(None)
+        self.merges["kept"] += 1
+        _kind, pos, rot, speed, q_known = pend
+        if q_known is not None:
+            yield from Expert._line_or(self, pos, rot, speed, q_known)
+        else:
+            yield from Expert.line(self, pos, rot, speed)
+
+    def _flush(self) -> Iterator[dict]:
+        """perception/engine_twin.py calls this before it reads where the arm is going (a look, a seat check)."""
+        yield from self._drain()
+
+    def mark(self, phase: str) -> None:
+        if self._dry:
+            self._dry_marks.append(phase)
+            return
+        super().mark(phase)
+
+    def _first_move(self, routine) -> np.ndarray | None:
+        """Run an expert routine without sending anything; the goal of its first joint move, or None when it
+        would have done something else first (an action, a turn pose before the move, a transfer the expert
+        itself found crossing the fixture)."""
+        self._dry, self._dry_marks = True, []
+        g = routine()
+        try:
+            next(g)
+            return None  # it wanted to send an action before any joint move
+        except StopIteration:
+            return None
+        except _Captured as cap:
+            bad = [m for m in self._dry_marks if "turn the palm" in m or "crosses" in m or "line" in m]
+            return None if bad else cap.goal
+        except Exception:  # an IK failure etc.: let the real run meet it, the expert's way
+            return None
+        finally:
+            self._dry = False
+            g.close()
+
+    def _clear_along(self, q0, q1, held=None) -> bool:
+        """The straight joint path q0 -> q1: inside the limits, off the fixture by the expert's own test (with the part
+        in the hand), and by distance: EVERY robot geom (the expert's test leaves out the wrist camera and its mount
+        plate) and the held part FIXTURE_MARGIN off the fixture; the gripper and held part MERGE_MARGIN off the table
+        and every other part; the rest of the arm FIXTURE_MARGIN off them. Pairs already that close where the path
+        starts (the base on the table) are not counted."""
+        q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
+        n = max(3, int(float(np.max(np.abs(q1 - q0))) / 0.04) + 2)
+        m, d = self.m, self.d
+        held_body = held[0] if held is not None else None
+        if not hasattr(self, "_robot_all"):
+            self._held_geoms()  # self._grip_g, self._parts_g
+            coll = lambda i: bool(m.geom_contype[i] or m.geom_conaffinity[i])  # noqa: E731
+            base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+            root = m.body_rootid[base]
+            self._robot_all = np.array([i for i in range(m.ngeom) if m.body_rootid[m.geom_bodyid[i]] == root and coll(i)], int)
+            self._fixture_g = np.array([i for i in range(m.ngeom) if (m.geom(i).name or "").startswith("fixture") and coll(i)], int)
+            self._table_g = np.array([i for i in range(m.ngeom) if "table" in (m.geom(i).name or "").lower() and coll(i)], int)
+            if os.environ.get("RC_LEAN_DEBUG"):
+                print(f"[lean] merge check: {len(self._robot_all)} robot geoms ({len(self._grip_g)} gripper) vs "
+                      f"{len(self._fixture_g)} fixture, {len(self._table_g)} table, {len(self._parts_g)} part geoms",
+                      file=sys.stderr, flush=True)
+        held_g = np.array([i for i in range(m.ngeom) if m.geom_bodyid[i] == held_body], int) if held_body is not None \
+            else np.zeros(0, int)
+        grip = np.array(sorted(set(self._grip_g)), int)
+        hand = np.concatenate([grip, held_g])
+        arm = np.array([g for g in self._robot_all if g not in set(grip)], int)
+        others = np.array([g for g in sorted(set(self._parts_g)) if held_body is None or m.geom_bodyid[g] != held_body], int)
+        free = np.concatenate([self._table_g, others])
+        groups = [(np.concatenate([self._robot_all, held_g]), self._fixture_g, self.FIXTURE_MARGIN),
+                  (hand, free, self.MERGE_MARGIN), (arm, free, self.FIXTURE_MARGIN)]
+        ft = np.zeros(6)
+
+        def near(a, b, margin):
+            """(i, j) index pairs of a x b closer than margin at the current self.d."""
+            if not len(a) or not len(b):
+                return set()
+            gap = (np.linalg.norm(d.geom_xpos[a][:, None, :] - d.geom_xpos[b][None, :, :], axis=2)
+                   - m.geom_rbound[a][:, None] - m.geom_rbound[b][None, :])
+            return {(int(a[ia]), int(b[ib])) for ia, ib in zip(*np.nonzero(gap < margin))
+                    if mujoco.mj_geomDistance(m, d, int(a[ia]), int(b[ib]), margin, ft) < margin}
+
+        self._fixture_free(q0, held=held)  # self.d at the start: what is already that close does not count
+        start = set().union(*(near(a, b, mg) for a, b, mg in groups))
+        for f in np.linspace(0.0, 1.0, n)[1:]:
+            q = q0 + (q1 - q0) * f
+            if not self.limits_ok(q) or not self._fixture_free(q, held=held):
+                return False  # _fixture_free leaves self.d at q, the held part moved with the hand
+            for a, b, mg in groups:
+                if near(a, b, mg) - start:
+                    return False
+        return True
+
+    def _merge_into(self, routine, held) -> Iterator[dict]:
+        """`routine` (an expert routine whose first motion is a joint move) with the deferred vertical move folded
+        into that joint move when it is clear, else the deferred move first and the routine the expert's way."""
+        pend = self._deferred()
+        goal = self._first_move(routine) if pend is not None else None
+        same = True
+        if goal is not None and self.lean["merge_same"]:
+            # The routine as the expert would run it from the top of the deferred move must choose the same joint
+            # goal: then everything after the merged move (descent, release) is the expert's own, tested path. A
+            # different choice (its ranking starts from where the hand is) once put the wrist camera on the fixture.
+            q_top = self.ik(pend[1], pend[2], np.asarray(self.env.target, float))
+            same = False
+            if q_top is not None:
+                saved = self.env.target
+                try:
+                    self.env.target = np.asarray(q_top, float)
+                    goal_top = self._first_move(routine)
+                finally:
+                    self.env.target = saved
+                same = goal_top is not None and bool(np.allclose(goal_top, goal, atol=2e-3))
+        ok = goal is not None and same and self._clear_along(self.env.target, goal, held=held)
+        if os.environ.get("RC_LEAN_DEBUG") and pend is not None:
+            span = None if goal is None else float(np.max(np.abs(goal - np.asarray(self.env.target, float))))
+            print(f"[lean] {pend[0]} merge: {'MERGED' if ok else 'kept'} (goal {'none' if goal is None else 'found'}, same {same}, "
+                  f"joint span {span if span is None else round(span, 2)} rad, held {held is not None})",
+                  file=sys.stderr, flush=True)
+        if ok:
+            self._set_deferred(None)
+            self.merges[pend[0]] += 1
+            self._armed, self._armed_goal, self._armed_pend, self._armed_held = True, goal, pend, held
+            try:
+                yield from routine()
+            finally:
+                self._armed = False
+            return
+        yield from self._drain()
+        yield from routine()
+
+    def move_q(self, goal, speed: float | None = None) -> Iterator[dict]:
+        if self._dry:
+            raise _Captured(goal)
+        if self._armed:
+            self._armed = False
+            if not np.allclose(np.asarray(goal, float), self._armed_goal, atol=1e-6) and \
+                    not self._clear_along(self.env.target, goal, held=self._armed_held):
+                # the real run chose another pose than the dry run (it should not): the deferred move first
+                _kind, pos, rot, spd, q_known = self._armed_pend
+                self.merges["kept"] += 1
+                if q_known is not None:
+                    yield from Expert._line_or(self, pos, rot, spd, q_known)
+                else:
+                    yield from Expert.line(self, pos, rot, spd)
+                if not self.path_clear(self.env.target, goal):
+                    raise RuntimeError("merged move: no clear way to the transfer pose")
+        else:
+            yield from self._drain()
+        yield from super().move_q(goal, speed)
+
+    def move(self, pos, rot, speed: float | None = None) -> Iterator[dict]:
+        if self._dry or self._deferred() is None:
+            yield from super().move(pos, rot, speed)
+            return
+        yield from self._merge_into(lambda: Expert.move(self, pos, rot, speed), self._carried())
+
+    def place_poses(self, name, positions, targets_r, release_dz=0.004, open_width=0.05) -> Iterator[dict]:
+        def routine():
+            self._in_place = True
+            try:
+                yield from Expert.place_poses(self, name, positions, targets_r, release_dz, open_width)
+            finally:
+                self._in_place = False
+        if self._dry or self._deferred() is None:
+            yield from routine()
+            return
+        yield from self._merge_into(routine, self._carried())
+
+    def _line_or(self, pos, rot, speed_m, q_known) -> Iterator[dict]:
+        if (self.lean["merge_retreat"] and self._in_place and not self._dry
+                and self.grip > 0.05 and abs(speed_m - self.p.retreat_speed) < 1e-9):  # (the expert keeps self.held set)
+            # place_poses' last move: up from pre_place_offset over the released part to the transfer height
+            yield from self._drain()
+            self._set_deferred(("retreat", np.asarray(pos, float).copy(), np.asarray(rot, float).copy(), speed_m,
+                               np.asarray(q_known, float).copy()))
+            return
+        yield from self._drain()
+        yield from super()._line_or(pos, rot, speed_m, q_known)
+
+    def line(self, pos, rot, speed_m: float = 0.006, stop_on_contact: bool = False) -> Iterator[dict]:
+        pend = self._deferred()
+        if pend is not None and not self._dry and not stop_on_contact:
+            p0, r0 = self.fk(self.env.target)
+            pos_a = np.asarray(pos, float)
+            if (np.linalg.norm(pos_a[:2] - p0[:2]) < 1e-3 and pos_a[2] >= p0[2] - 1e-4
+                    and np.abs(np.asarray(rot, float) - r0).max() < 1e-3):
+                # a straight rise where the hand is (the engine twin's "up to the transfer height" before a look,
+                # rise() before a pick): it goes where the deferred move goes; keep the higher of the two
+                kind, ppos, prot, pspeed, pq = pend
+                if pos_a[2] > ppos[2] + 1e-4:
+                    self._set_deferred((kind, np.array([p0[0], p0[1], pos_a[2]]), r0.copy(), pspeed, None))
+                return
+        if not self._dry:
+            yield from self._drain()
+        yield from super().line(pos, rot, speed_m, stop_on_contact)
+
+    def approach(self, pos, rot, contact_stop: bool = True, slow_zone: float | None = None) -> Iterator[dict]:
+        yield from self._drain()
+        yield from super().approach(pos, rot, contact_stop, slow_zone)
+
     def lift(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
+        if self.lean["lift_turn"] and not self._dry:
+            yield from self._drain()
+            p0, _ = self.fk(self.env.target)
+            yield from Expert.line(self, np.array([xy[0], xy[1], p0[2] + self.p.gentle_lift]), rot, self.p.near_speed)
+            top = np.array([xy[0], xy[1], self.reachable_z(xy, rot) or p0[2] + 0.04])
+            self._set_deferred(("lift", top, np.asarray(rot, float).copy(), self.p.lift_speed, None))
+            return
+        yield from self._lift_plain(xy, rot)
+
+    def _lift_plain(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
         thin = True  # the expert's gentle 4 cm start unless we know the part is not a washer
         if self.lean["brisk_lift"] and self.held:
             try:

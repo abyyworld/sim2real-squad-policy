@@ -141,6 +141,56 @@ def _looks_like(m: dict, dims: dict) -> bool:
     return m.get("hex", 0.0) < 0.35 and m.get("hole", 0.0) >= 0.12  # washer
 
 
+def _joined(blobs: list, value: np.ndarray, table: float, sat: np.ndarray, table_s: float) -> list[dict]:
+    """Pairs of blobs with steel between them: one part, cut in two by a shadow (the arm's own falls across what
+    it looks at; steel in the shade is too dim for the mask but still grey, where the table keeps its colour).
+    Each pair as one blob; a gap with the table's colour is bare table between two parts and is left alone."""
+    out = []
+    h, w = value.shape
+    for i in range(len(blobs)):
+        for j in range(i + 1, len(blobs)):
+            a, b = blobs[i], blobs[j]
+            if a["edge"] or b["edge"]:
+                continue
+            pa, pb = np.stack([a["u"], a["v"]], 1), np.stack([b["u"], b["v"]], 1)
+            ca, cb = pa.mean(0), pb.mean(0)
+            gap = float(np.linalg.norm(cb - ca))
+            if gap < 1e-6:
+                continue
+            d = (cb - ca) / gap
+            lo, hi = float(((pa - ca) @ d).max()), float(((pb - ca) @ d).min())  # the strip runs from a's far edge to b's near edge
+            if hi - lo > 90.0:
+                continue  # farther apart than any shadow of the hand is wide
+            if hi - lo >= 3.0:
+                n = np.array([-d[1], d[0]])
+                ts = np.arange(lo + 1.0, hi - 0.5, 1.0)
+                pts = (ca[None, None, :] + ts[:, None, None] * d[None, None, :]
+                       + np.arange(-4.0, 4.5, 2.0)[None, :, None] * n[None, None, :]).reshape(-1, 2)
+                uu = np.clip(pts[:, 0].astype(int), 0, w - 1)
+                vv = np.clip(pts[:, 1].astype(int), 0, h - 1)
+                if float(np.median(sat[vv, uu])) >= 0.6 * table_s:
+                    continue  # the gap has the table's colour: nothing lies there
+            out.append({"u": np.concatenate([a["u"], b["u"]]), "v": np.concatenate([a["v"], b["v"]]),
+                        "area": a["area"] + b["area"], "filled": a["filled"] + b["filled"], "edge": False,
+                        "value": value, "table": table, "metal": bool(a.get("metal", True) and b.get("metal", True))})
+    return out
+
+
+def _solidity(b: dict) -> float:
+    """Blob area over its convex hull's: ~0.93-0.97 for a bolt head seen from above, ~0.8 for the head and a
+    stub of shank of a lying bolt (a shadow hides the rest)."""
+    import cv2
+
+    u, v = b["u"].astype(int), b["v"].astype(int)
+    m = np.zeros((int(v.max()) - int(v.min()) + 3, int(u.max()) - int(u.min()) + 3), np.uint8)
+    m[v - v.min() + 1, u - u.min() + 1] = 1
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        return 0.0
+    c = max(cs, key=cv2.contourArea)
+    return float(cv2.contourArea(c) / max(cv2.contourArea(cv2.convexHull(c)), 1.0))
+
+
 def at_height(joint_pos, uv, z: float) -> list[float]:
     """The table xy of image point `uv` if what it shows is `z` above the table."""
     p = _plane_points(wrist_camera(joint_pos), np.asarray([uv[0]], float), np.asarray([uv[1]], float), float(z))[0]
@@ -189,24 +239,54 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
     hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
     value = hsv[..., 2].astype(np.float32)
     table = float(np.median(value[hsv[..., 1] < 110])) if np.any(hsv[..., 1] < 110) else float(np.median(value))
+    table_s = float(np.median(hsv[..., 1]))  # the table fills the frame: its colour's saturation
     for level in (45.0, 30.0):
         cands = []
         for b in _blob_candidates(_mask(rgb, exclude, level)):
             b["value"], b["table"] = value, table
+            # Bare steel is grey; a patch of table in the sun keeps the table's colour. On the strict level
+            # everything counts, on the loose one only what is clearly greyer than the table.
+            vv, uu = np.clip(b["v"].astype(int), 0, hsv.shape[0] - 1), np.clip(b["u"].astype(int), 0, hsv.shape[1] - 1)
+            b["metal"] = level == 45.0 or float(hsv[vv, uu, 1].mean()) < 0.6 * table_s
             centre = _plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)).mean(0)
             dist = float(np.linalg.norm(centre - believed))
             if dist < reach:
                 cands.append((dist, b))
-                if near is not None and level == 45.0:  # the strict level only: the loose one also takes sunlit table
+                if near is not None and b["metal"]:  # not a sunlit patch of table (the loose level takes those too)
                     near.append((dist, [float(centre[0]), float(centre[1])], bool(b["edge"]),
                                  [float(np.mean(b["u"])), float(np.mean(b["v"]))], int(b["area"])))
         seen = seen or bool(cands)
+        if dims["shape"] == "bolt" and len(cands) > 1:
+            # A lying bolt with a shadow across it comes as two blobs (and its head half alone passes as a bolt on
+            # its head): first try what two blobs with a dark strip between them make together.
+            full = float(dims["length"]) + float(dims["head_height"])
+            best = None
+            for jb in _joined([b for _, b in sorted(cands, key=lambda c: c[0])], value, table,
+                              hsv[..., 1].astype(np.float32), table_s):
+                # Only the believed size: what lies across the gap may be a neighbour, so a joined blob confirms a
+                # lying bolt of this length and never changes its class.
+                m = _fit(cam, jb, _plane_points(cam, jb["u"], jb["v"], z_base + _z_mid(dims)), dims, believed,
+                         z_base + _z_mid(dims), axis_hint, [], max_shift + 0.5 * full)
+                if m is None or m["state"] != "lying":
+                    continue
+                err = _size_error(m, dims)
+                if err <= 0.08 and (best is None or err < best[0]):
+                    best = (err, kit_id, m)
+            if best is not None:
+                m = best[2]
+                m["joined"] = True
+                return m
         for _, b in sorted(cands, key=lambda c: c[0]):
             own = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)), dims, believed,
                        z_base + _z_mid(dims), axis_hint, why, max_shift)
-            if own is not None and own["state"] == "standing" and level != 45.0:
-                why.append(f"round blob {own['blob_mm']} mm only on the loose level: not metal")
-                own = None  # a bolt's head and tip are bright metal; a round patch this dim is sunlit table
+            if own is not None and own["state"] == "standing" and not b["metal"]:
+                why.append(f"round blob {own['blob_mm']} mm has the table's colour: not metal")
+                own = None  # a bolt's head and tip are bright steel; a round patch this dim is sunlit table
+            if own is not None and own["state"] == "standing" and state == "lying" and own.get("solidity", 1.0) < 0.88:
+                # Believed lying, and the round blob is not a solid head outline: the head and a stub of shank of
+                # a lying bolt with a shadow over the rest. A lying bolt does not stand up by itself.
+                why.append(f"round blob {own['blob_mm']} mm is not a head seen from above (solidity {own['solidity']:.2f})")
+                own = None
             own_err = _size_error(own, dims) if own is not None else 9.9
             if own is not None and own["state"] == "flat" and not _looks_like(own, dims):
                 own_err = max(own_err, 0.5)  # the right size but not this kind of part (a ring taken for a nut)
@@ -216,7 +296,8 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
             for kid, d in others:
                 m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(d)), d, believed,
                          z_base + _z_mid(d), axis_hint, [], max_shift)
-                if m is not None and m["state"] == "standing" and level != 45.0:
+                if m is not None and m["state"] == "standing" and (not b["metal"] or (
+                        state == "lying" and m.get("solidity", 1.0) < 0.88)):
                     continue
                 if m is not None and _looks_like(m, d) and (d["shape"] == dims["shape"] or m["state"] == "flat"):
                     err = _size_error(m, d)
@@ -307,7 +388,8 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
         # A round blob the size of the head: the bolt stands on its head (seen from straight above).
         hh = float(dims["head_height"])  # the outline is the head, at about its own height
         c = _plane_points(cam, b["u"], b["v"], hh).mean(0)
-        out.update(pos=[float(c[0]), float(c[1]), 0.5 * full], axis=[0.0, 0.0, -1.0], state="standing")
+        out.update(pos=[float(c[0]), float(c[1]), 0.5 * full], axis=[0.0, 0.0, -1.0], state="standing",
+                   solidity=_solidity(b))
     elif shape == "bolt":
         if not 0.9 * full <= length <= 1.18 * full:
             why.append(f"blob {out['blob_mm']} mm is not a {1000 * full:.0f} mm bolt")
@@ -386,12 +468,16 @@ def survey(rgb: np.ndarray, joint_pos, kits: dict, known_xy: list, exclude: np.n
     table = float(np.median(value[hsv[..., 1] < 110])) if np.any(hsv[..., 1] < 110) else float(np.median(value))
     found: list[dict] = []
     taken = [np.asarray(k, float)[:2] for k in known_xy]
+    table_s = float(np.median(hsv[..., 1]))
     for level in (45.0, 30.0):
         for b in _blob_candidates(_mask(rgb, exclude, level)):
             b["value"], b["table"] = value, table
             xy = _plane_points(cam, b["u"], b["v"], 0.012).mean(0)
             if any(np.linalg.norm(xy - t) < near for t in taken) or (inside is not None and not inside(xy)):
                 continue
+            vv, uu = np.clip(b["v"].astype(int), 0, hsv.shape[0] - 1), np.clip(b["u"].astype(int), 0, hsv.shape[1] - 1)
+            if level != 45.0 and float(hsv[vv, uu, 1].mean()) >= 0.6 * table_s:
+                continue  # on the loose level only what is clearly greyer than the table: steel, not sunlit wood
             best = None
             for kid, d in kits.items():
                 m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], _z_mid(d)), d, xy, _z_mid(d), None, [], 0.05)

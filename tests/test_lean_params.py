@@ -15,6 +15,7 @@ def test_defaults_are_the_judged_candidate() -> None:
     os.environ.pop("RC_LEAN_PARAMS", None)
     p = motion.lean_params()
     assert p["preopen"] and p["settle_stall"] and not p["brisk_lift"]
+    assert not p["lift_turn"] and not p["merge_retreat"] and p["merge_same"]  # merges off until judged
     assert p["expert"] == {"joint_speed": 0.046, "pre_place_offset": 0.05}
     assert "transit_z" not in p["expert"]  # 0.30 m lost completions, lower trips the speed stop
 

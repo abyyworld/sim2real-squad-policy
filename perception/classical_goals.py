@@ -216,15 +216,17 @@ ODD_KIND_PENALTY = float(_os.environ.get("RC_ODD_KIND", "8.0"))
 
 
 def seat_fits(seat: str, over: bool = False) -> list[str]:
-    """Kit classes that can end in this seat: IN it (bolt in a bore; nut, bolt head-down or washer in a pocket),
-    or lying OVER a bore's mouth (over=True: washers and nuts)."""
+    """Kit classes that can end in this seat: IN it (a bolt in a bore at least as wide as its shank, a nut in a
+    pocket at least as wide across flats), or lying OVER a bore's mouth (over=True: washers and nuts). The engine
+    has no other goal into a pocket (engine/rc_engine/tasks/tabletop.py: a bolt head or a washer in a pocket is
+    never a goal), so a pocket never takes a bolt or a washer: a moved bolt read into a filled pocket sent the
+    text's "bolt to the tray" into that pocket (sources._keep_image_seats)."""
     if seat in BORE_DIA:
         if over:
             return list(WASHER_OD) + list(NUT_AF)
         return [c for c, d in BOLT_SHANK.items() if d <= BORE_DIA[seat] + 1e-6]
     af = HEX_AF[seat]
-    return ([c for c, x in NUT_AF.items() if x < af] + [c for c, x in BOLT_HEAD_AF.items() if x < af]
-            + [c for c, x in WASHER_OD.items() if x < af])
+    return [c for c, x in NUT_AF.items() if x < af]
 
 
 def read_seats(measures: dict[str, dict[str, dict]], seats: dict[str, np.ndarray]) -> list[dict]:
