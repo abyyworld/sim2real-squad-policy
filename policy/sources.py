@@ -353,7 +353,7 @@ PLAN_ON_GOALS = False
 
 def text_targets(parts: list, instruction: str | None, tray_xy=None, fixture_xy=None) -> list[dict]:
     import re
-    from perception.goals_text import Part, goals_from_text
+    from perception.goals_text import UNRESOLVED_ON, Part, goals_from_text, support_guess
     found = []
     for i, p in enumerate(parts):
         m = re.match('(bolt|nut|washer)_m(\\d+)', str(p.kit_id))
@@ -364,7 +364,9 @@ def text_targets(parts: list, instruction: str | None, tray_xy=None, fixture_xy=
         if not g.seat and (not (g.on and PLAN_ON_GOALS)):
             continue
         t = {'kit_id': parts[int(g.part)].kit_id, 'seat': g.seat, 'conf': 1.0, 'source': 'text', 'pose': g.pose, 'on': '', 'part_index': int(g.part)}
-        if g.on:
+        if g.on == UNRESOLVED_ON:
+            t.update(on=support_guess(found[[f.pid for f in found].index(g.part)].size), on_kind='bolt', on_unresolved=True)
+        elif g.on:
             t.update(on=parts[int(g.on)].kit_id, on_index=int(g.on))
         out.append(t)
     return out

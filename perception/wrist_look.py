@@ -1,5 +1,6 @@
 from __future__ import annotations
 import math
+import os
 import numpy as np
 from .fk import wrist_camera
 MAX_SHIFT = 0.035
@@ -311,6 +312,14 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
             if axis_hint is not None:
                 hint = np.asarray(axis_hint, float)[:2]
                 axis = major if major @ hint >= 0 else -major
+        elif axis_hint is not None and os.environ.get('RC_LOOK_HEADTIP', '1') == '1':
+            d = float(dims.get('diameter', 0.0) or 0.0)
+            wide = max(w_lo, w_hi)
+            near = float(np.linalg.norm(np.asarray(mid[:2], float) - np.asarray(believed, float)[:2])) < 0.025
+            if near and (d > 0 and wide < 1.1 * d or wide > 1.25 * 1.1547 * af):
+                hint = np.asarray(axis_hint, float)[:2]
+                axis = major if major @ hint >= 0 else -major
+                out['head_from'] = f"wider end {1000 * wide:.0f} mm is no head: kept the twin's head end"
         out.update(pos=[float(mid[0]), float(mid[1]), z_mid], axis=[float(axis[0]), float(axis[1]), 0.0], state='lying')
     else:
         th = float(dims.get('thickness', 0.0))

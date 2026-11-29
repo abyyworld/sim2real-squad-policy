@@ -68,7 +68,7 @@ def _ramp(distance: float, speed: float, ramp: int=4) -> list[float]:
 
 def _wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
-BOLT_AIM_MM = {0.016: (0.215, 0.795)}
+BOLT_AIM_MM = {0.016: (-0.79, 0.21)}
 
 def _bolt_aim(part) -> np.ndarray:
     if os.environ.get('RC_BOLT_AIM', '1').strip().lower() in ('0', 'off', 'no') or os.environ.get('RC_REAL_MODE', 'off').strip().lower() not in ('', 'off'):
@@ -101,6 +101,7 @@ class ExpertParams:
     release_tray: float = DROP_DZ
     approach_dz: float = APPROACH_DZ
     release_pocket: float = 0.004
+    release_part_gap: float = 0.006
     release_hole: tuple = (0.006, 0.014, 0.022, 0.03, 0.04)
     hole_release: str = 'size'
     release_standing: tuple = (0.004, 0.01, 0.018, 0.026, 0.034)
@@ -603,6 +604,31 @@ class Expert:
                 return False
         return True
 
+    def _release_clear(self, q: np.ndarray, name: str, gap: float) -> bool:
+        d = self.d
+        self._sync_scene(d)
+        d.qpos[:6] = q
+        mujoco.mj_kinematics(self.m, d)
+        parts = self._held_geoms()
+        bodies = getattr(self.env, 'part_body', {}) or {}
+        held = bodies.get(name)
+        palm = d.site_xpos[self.site]
+        seats = getattr(self.env, 'seats', None) or {}
+        axes = [np.asarray(s.xy, float)[:2] for s in seats.values() if getattr(s, 'kind', '') in ('hex_pocket', 'hole_vertical')]
+        if not axes:
+            return True
+        seated = {b for b in set((int(x) for x in bodies.values())) if b != held and min((float(np.linalg.norm(d.xpos[b][:2] - c)) for c in axes)) < 0.012}
+        others = [g for g in parts if int(self.m.geom_bodyid[g]) in seated and self.m.geom_contype[g] and (float(np.linalg.norm(d.geom_xpos[g] - palm)) < 0.25)]
+        if not others:
+            return True
+        ft = np.zeros(6)
+        for g in self._grip_g:
+            for o in others:
+                if mujoco.mj_geomDistance(self.m, d, g, o, gap, ft) < gap:
+                    self.clash = f'{self.m.geom(g).name}|{self.m.geom(o).name}'
+                    return False
+        return True
+
     def open_for(self, width: float) -> float:
         return float(np.clip((width + 0.03) / 0.134, 0.25, 1.0))
 
@@ -762,7 +788,13 @@ class Expert:
                     cost = float(np.sum(np.abs(q_high - env.target)))
                     group.append((cost, pp, rp, pre, high, q_high, dz, q, q_pre))
             group.sort(key=lambda c: c[0])
-            best = next((c for c in group if self.path_clear(env.target, c[5])), None)
+            best = None
+            if self.p.release_part_gap > 0:
+                best = next((c for c in group if self.path_clear(env.target, c[5]) and self._release_clear(c[7], name, self.p.release_part_gap)), None)
+                if best is None and group:
+                    self.mark(f'release: no pose keeps {1000 * self.p.release_part_gap:.0f} mm from the other parts')
+            if best is None:
+                best = next((c for c in group if self.path_clear(env.target, c[5])), None)
             if best is not None:
                 break
             if group:
@@ -1030,20 +1062,32 @@ class Expert:
                 targets.append(self._turn(rot[:, 2], n) @ rot)
                 centres.append(np.array([spot[0], spot[1], z]))
         self.mark(f'lay flat {name}')
-        yield from self.place_poses(name, centres, targets, release_dz=0.0, open_width=span)
+        try:
+            yield from self.place_poses(name, centres, targets, release_dz=0.0, open_width=span)
+        except RuntimeError:
+            if os.environ.get('RC_LAYFLAT_FALLBACK', '1').strip() != '1':
+                raise
+            self._held_on_edge = name
+            self.mark(f'lay flat {name} unreachable: placing it from the on-edge grip')
 
     def flat_to_seat(self, goal) -> Iterator[dict]:
         name = goal.part
         part = self.scene.part_spec(name)
         for _ in range(2):
-            if part.shape != 'nut' or part.across_flats > 0.04 or abs(float(self.scene.part_pose(name)[1][2, 2])) > 0.7:
+            if part.shape != 'nut' or part.across_flats > 0.04 or abs(float(self.scene.part_pose(name)[1][2, 2])) > 0.7 or (getattr(self, '_held_on_edge', None) == name):
                 break
             yield from self.lay_nut_flat(name)
+            if getattr(self, '_held_on_edge', None) == name:
+                break
             yield from self.rest(name)
         pos, rot = self.scene.part_pose(name)
         normal = rot[:, 2]
         width = part_width(part)
-        if abs(normal[2]) > 0.7:
+        held = getattr(self, '_held_on_edge', None) == name
+        self._held_on_edge = None
+        if held:
+            pass
+        elif abs(normal[2]) > 0.7:
             yield from self.pick_at(pos, math.atan2(rot[1, 0], rot[0, 0]), width, min_pad_z=0.006, name=name, yaw_step=math.pi / 3 if part.shape == 'nut' else math.radians(15))
         else:
             span = part.across_flats * 2 / math.sqrt(3.0) if part.shape == 'nut' else width

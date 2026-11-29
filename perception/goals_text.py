@@ -228,9 +228,17 @@ def _pick(parts: list[Part], kind: str, quals: list[str], near: tuple | None=Non
     _AMBIG.add(min(cands, key=lambda p: p.size).pid)
     return [min(cands, key=lambda p: p.size)]
 _WASHER_SUPPORTS = {12: (), 16: (16,), 20: (16,), 33: (24, 30)}
+UNRESOLVED_ON = '?'
+_BOLT_KIT = {16: 'bolt_m16x50', 24: 'bolt_m24x70', 30: 'bolt_m30x100'}
 
-def _washer_support(parts: list[Part], targets: list[Part], quals: list[str], seen: set) -> Part:
+def support_guess(washer_size: int) -> str:
+    sizes = _WASHER_SUPPORTS.get(washer_size, ())
+    return _BOLT_KIT.get(sizes[0], '') if len(sizes) == 1 else ''
+
+def _washer_support(parts: list[Part], targets: list[Part], quals: list[str], seen: set) -> Part | None:
     bolts = _kit(parts, 'bolt')
+    if not bolts:
+        return None
     size = next((int(q[1:]) for q in quals if q.startswith('#')), None)
     if size is not None:
         bolts = [b for b in bolts if b.size == size]
@@ -512,8 +520,11 @@ def _parse(instruction: str, parts: list[Part], fixture_xy=None) -> list[Goal]:
                 continue
             quals = [q for q in (m.group('on') or 'the bolt').split()[1:-1] if q not in ('standing', 'upright', 'vertical')]
             b = _washer_support(parts, targets, quals, seen)
-            refs['bolt'] = b
-            fn = lambda p: Goal(p.pid, '', '', b.pid) if p.kind == 'washer' else None
+            if b is None:
+                fn = lambda p: Goal(p.pid, '', '', UNRESOLVED_ON) if p.kind == 'washer' else None
+            else:
+                refs['bolt'] = b
+                fn = lambda p: Goal(p.pid, '', '', b.pid) if p.kind == 'washer' else None
         if not assign(targets, fn, named):
             if not pending:
                 state['open'] = (fn, named)
@@ -593,7 +604,14 @@ def targets_from_text(instruction: str, parts) -> list[dict]:
         if kp is not None:
             plist.append(kp)
             kit_of[kp.pid] = p.kit_id if not isinstance(p, dict) else p['kit_id']
-    return [{'kit_id': kit_of[g.part], 'seat': g.seat, 'on': kit_of.get(g.on, ''), 'pose': g.pose, 'conf': 1.0, 'src': 'text', 'ambiguous': g.ambiguous} for g in goals_from_text(instruction, plist)]
+    out = []
+    for g in goals_from_text(instruction, plist):
+        t = {'kit_id': kit_of[g.part], 'seat': g.seat, 'on': kit_of.get(g.on, ''), 'pose': g.pose, 'conf': 1.0, 'src': 'text', 'ambiguous': g.ambiguous}
+        if g.on == UNRESOLVED_ON:
+            size = next((p.size for p in plist if p.pid == g.part), 0)
+            t.update(on=support_guess(size), on_kind='bolt', on_unresolved=True)
+        out.append(t)
+    return out
 
 def merge_targets(image_targets: list[dict], text_targets: list[dict]) -> list[dict]:
     if not text_targets:
