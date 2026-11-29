@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 try:
@@ -21,6 +22,7 @@ except ImportError:
 BANK = Path(__file__).resolve().parent
 ROOT = BANK.parent
 CONF = json.loads((BANK / 'routes.json').read_text())
+ENV0 = dict(os.environ)
 
 def _log(msg: str) -> None:
     print(f'[bank] {msg}', flush=True)
@@ -73,42 +75,106 @@ def _hold(obs: dict[str, Any]) -> dict[str, Any]:
     grip = float(grip) if isinstance(grip, (int, float)) and 0.0 <= float(grip) <= 1.0 else 1.0
     return {'type': 'action_chunk', 'actions': [{'type': 'joint_delta', 'values': [0.0] * 6, 'gripper': grip}]}
 
+def _inside(path: str, d: str) -> bool:
+    return path == d or path.startswith(d + os.sep)
+
+def _unload(d: str) -> None:
+    for name, mod in list(sys.modules.items()):
+        try:
+            f = str(getattr(mod, '__file__', None) or '')
+            paths = [str(p) for p in getattr(mod, '__path__', None) or []]
+        except Exception:
+            continue
+        if _inside(f, d) or any((_inside(p, d) for p in paths)):
+            sys.modules.pop(name, None)
+    sys.path[:] = [p for p in sys.path if not _inside(str(p), d)]
+    importlib.invalidate_caches()
+
+def fallback_for(task_id: Any) -> str | None:
+    fb = CONF.get('fallback')
+    if isinstance(fb, dict):
+        return fb.get(str(task_id), fb.get('*'))
+    return fb
+
 class BankPolicy(Policy):
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.inner: Any = None
         self.tree: str | None = None
+        self.tried: set[str] = set()
+        self.failed = False
         self.seen: set[str] = set()
+        self.act_errors = 0
 
     def load(self) -> None:
-        _prewarm()
+        try:
+            _prewarm()
+        except Exception:
+            _log(f'pre-warm failed (ignored):\n{traceback.format_exc()}')
         _log('ready: no tree loaded until the first non-warm-up act')
 
-    def _load_tree(self, tid: str) -> None:
-        tree, env = route_for(tid)
+    def _try_tree(self, tid: str, tree: str, env: dict[str, str]) -> bool:
+        if tree in self.tried or tree not in CONF['trees']:
+            return False
+        self.tried.add(tree)
+        d = str((ROOT / CONF['trees'][tree]).resolve())
         t0 = time.monotonic()
-        os.environ.update(env)
-        sys.path.insert(0, str((ROOT / CONF['trees'][tree]).resolve()))
-        module, attr = CONF['entry'].split(':')
-        inner = getattr(importlib.import_module(module), attr)()
-        t_imp = time.monotonic() - t0
-        inner.load()
+        try:
+            os.environ.clear()
+            os.environ.update(ENV0)
+            os.environ.update(env)
+            sys.path.insert(0, d)
+            module, attr = CONF['entry'].split(':')
+            inner = getattr(importlib.import_module(module), attr)()
+            t_imp = time.monotonic() - t0
+            inner.load()
+        except Exception:
+            _log(f'TREE {tree} FAILED TO LOAD for task_id {tid}:\n{traceback.format_exc()}')
+            try:
+                _unload(d)
+            except Exception:
+                pass
+            os.environ.clear()
+            os.environ.update(ENV0)
+            return False
         self.inner, self.tree = (inner, tree)
         extra = f", env {' '.join((f'{k}={v}' for k, v in sorted(env.items())))}" if env else ''
         _log(f"route: task_id {tid} -> tree {tree} ({CONF['trees'][tree]}{extra}) loaded in {time.monotonic() - t0:.1f} s (import {t_imp:.1f} s, load {time.monotonic() - t0 - t_imp:.1f} s)")
+        return True
+
+    def _load_for(self, tid: str) -> None:
+        tree, env = route_for(tid)
+        if self._try_tree(tid, tree, env):
+            return
+        fb = fallback_for(tid)
+        if fb and fb != tree:
+            _log(f'task_id {tid}: tree {tree} did not load; falling back to tree {fb}')
+            fb_env = {str(k): str(v) for k, v in ((CONF.get('env') or {}).get(fb) or {}).items()}
+            if self._try_tree(tid, fb, fb_env):
+                return
+        self.failed = True
+        _log(f'task_id {tid}: no tree loaded; this process answers hold actions')
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
-        tid = str(obs.get('task_id'))
-        if self.inner is None:
-            if str(obs.get('episode_id') or '').startswith('warmup'):
+        try:
+            tid = str(obs.get('task_id'))
+            if self.inner is None and (not self.failed):
+                if str(obs.get('episode_id') or '').startswith('warmup'):
+                    return _hold(obs)
+                with self.lock:
+                    if self.inner is None and (not self.failed):
+                        self._load_for(tid)
+            if self.inner is None:
                 return _hold(obs)
-            with self.lock:
-                if self.inner is None:
-                    self._load_tree(tid)
-        if tid not in self.seen:
-            self.seen.add(tid)
-            want = route_for(tid)[0]
-            if want != self.tree:
-                _log(f'task_id {tid} routes to tree {want}, but this process already runs tree {self.tree}: staying')
-        return self.inner.act(obs)
+            if tid not in self.seen:
+                self.seen.add(tid)
+                want = route_for(tid)[0]
+                if want != self.tree and want not in self.tried:
+                    _log(f'task_id {tid} routes to tree {want}, but this process runs tree {self.tree}: staying')
+            return self.inner.act(obs)
+        except Exception:
+            self.act_errors += 1
+            if self.act_errors <= 3:
+                _log(f'act error ({self.act_errors}), holding:\n{traceback.format_exc()}')
+            return _hold(obs)

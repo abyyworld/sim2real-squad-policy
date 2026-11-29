@@ -148,3 +148,27 @@ def decide(images: dict | None, joint_pos=None, episode_id: str | None=None, ste
         return is_real(images or {}, joint_pos, episode_id, step)
     except Exception:
         return False
+REAL_PART_BOX = ((-0.5, 0.95), (-0.6, 0.45), (-0.03, 0.25))
+REAL_PART_MIN_R = 0.2
+REAL_PART_CONF = 0.25
+
+def plausible_parts(parts: list) -> list:
+    keep = []
+    for p in parts:
+        x, y, z = (float(v) for v in list(p.pos)[:3])
+        inside = all((lo <= v <= hi for v, (lo, hi) in zip((x, y, z), REAL_PART_BOX))) and float(np.hypot(x, y)) >= REAL_PART_MIN_R
+        if inside:
+            keep.append(p)
+        else:
+            print(f'[sim2real] real mode: dropped {p.kit_id} at ({x:.2f}, {y:.2f}, {z:.2f}) m, conf {float(p.conf):.2f}: outside the reachable table', flush=True)
+    best: dict = {}
+    for p in keep:
+        k = str(p.kit_id).split('_')[0]
+        best[k] = max(best.get(k, 0.0), float(p.conf))
+    out = []
+    for p in keep:
+        if float(p.conf) >= REAL_PART_CONF or float(p.conf) >= best[str(p.kit_id).split('_')[0]]:
+            out.append(p)
+        else:
+            print(f'[sim2real] real mode: dropped {p.kit_id} conf {float(p.conf):.2f} < {REAL_PART_CONF} (a surer part of its kind is kept)', flush=True)
+    return sorted(out, key=lambda p: -float(p.conf))

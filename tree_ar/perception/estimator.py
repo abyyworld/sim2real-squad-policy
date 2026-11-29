@@ -34,6 +34,9 @@ def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tu
     if not fx.get('nominal') and (not fx.get('real_mode')):
         fx = fit_fixture_views({k: dets[k] for k in dets if k in cams}, cams, init=fx) or fx
     parts = parts_from_wrist(dets, cams)
+    if real:
+        from .real_mode import plausible_parts
+        parts = plausible_parts(parts)
     gcams = {'wrist': wrist_camera(GOAL_Q), 'left': cams['left'], 'right': cams['right']}
     targets = targets_from_goal(gdets, gcams, fx) if gdets else []
     return SceneEstimate(fx, parts, seat_positions(fx), {k: {'pos': c.pos.tolist(), 'R': c.R.tolist(), 'fovy': c.fovy} for k, c in cams.items()}, targets)
