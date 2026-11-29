@@ -1,0 +1,22 @@
+{
+ "entry": "policy.sim2real:Sim2RealPolicy",
+ "trees": {
+  "A": "tree_a",
+  "AR": "tree_ar",
+  "B": "tree_b"
+ },
+ "default": "AR",
+ "routes": {
+  "bolt_to_tray": "AR",
+  "bolt_and_nut_to_fixture": "AR",
+  "4": "A",
+  "1": "B",
+  "2": "B",
+  "3": "B"
+ },
+ "env": {
+  "AR": {
+   "RC_REAL_MODE": "auto"
+  }
+ }
+}
