@@ -536,7 +536,11 @@ class EngineTwinPlanner:
         self._pocket_nuts: list = []  # (part, seat) of nuts this plan put into pockets
         self._pressed = False
         self._again = None  # a part whose look asked for a second one, from straight above where it was found
-        self._recentred: set = set()
+        self._recentred: dict = {}  # part -> looks repeated from straight above what was seen (two at most)
+        self._look_xy: dict = {}  # part -> the table point its next look is taken over (a blob seen off-centre)
+        self._stood: set = set()  # bolts a look found standing where they were believed lying
+        self._not_it: dict = {}  # part -> table points where a look from straight above found something else
+        self._missed: list = []  # (kit, xy) of every pick that came up with an empty hand
         self._delivered: list = []  # (kit, seat or on) of every goal the expert has finished
         self._absent = False
         # RC_TWIN_LOOK: "auto" looks before every goal except "anywhere in the tray" ones (loose tolerance,
@@ -606,23 +610,36 @@ class EngineTwinPlanner:
                     if self._wants_look(goal) and (yield from self._to_look(goal.part)):
                         self._absent = False
                         self._again = None
+                        was_up = self._upright(goal.part)
                         yield (LOOK, goal.part)  # produce() re-measures the part and moves it in the twin
                         if self._absent:  # nothing there: the twin was rebuilt without it; take what is left
                             continue
-                        if self._again == goal.part and (yield from self._to_look(goal.part)):
-                            yield (LOOK, goal.part)  # seen off-centre: once more, from straight above it
-                            if self._absent:
-                                continue
+                        for _ in range(2):  # seen off-centre: again, from straight above what was seen
+                            if self._again != goal.part or self._absent:
+                                break
+                            self._again = None
+                            if not (yield from self._to_look(goal.part, self._look_xy.get(goal.part))):
+                                break
+                            yield (LOOK, goal.part)
+                        self._look_xy.pop(goal.part, None)
+                        if self._absent:
+                            continue
+                        if not was_up and goal.part in self.twin.kit_of and self._upright(goal.part) \
+                                and goal.part not in self._stood:
+                            self._stood.add(goal.part)
+                            continue  # found standing where it was believed lying: the goal starts over (lay-down first)
                     if goal.seat and goal.seat != "tray" and not goal.on and goal.seat in self.seats_done:
                         _log(f"action {self.steps}: {goal.part} -> {goal.seat}: that seat is filled, goal dropped")
                         self.todo.pop(0)  # a second part of the class (a phantom or a duplicate), seen as it is now
                         continue
                     gen = self.expert.actions()
+                    spot = (self.twin.kit_of.get(goal.part), np.asarray(self.twin.env.part_pose(goal.part)[0][:2], float).copy())
                     while True:
                         a = next(gen)
                         if feed.finished and not np.any(np.asarray(a["values"], float)):
                             break  # the expert is parked (a FastExpert first sends its queued retreat)
                         if self._diverged >= 2:
+                            self._missed.append(spot)  # the hand came up empty from there
                             raise _Diverged(f"measured gripper {self.grip_err:+.2f} off the twin's")
                         if self._blocked >= 1:
                             raise _Diverged(f"arm held back: joints {self.max_sync_err:.3f} rad off the twin's")
@@ -733,11 +750,16 @@ class EngineTwinPlanner:
             yield (LOOK, goal.part)  # believed standing: see what is really there before the hand goes for it
             if self._absent:
                 return
-            if self._again == goal.part and abs(env.bolt_points(goal.part)["axis"][2]) > 0.3 \
-                    and (yield from self._to_look(goal.part)):
-                yield (LOOK, goal.part)  # seen off-centre: once more, from straight above it
-                if self._absent:
-                    return
+            for _ in range(2):  # seen off-centre: again, from straight above what was seen
+                if self._again != goal.part or self._absent:
+                    break
+                self._again = None
+                if not (yield from self._to_look(goal.part, self._look_xy.get(goal.part))):
+                    break
+                yield (LOOK, goal.part)
+            self._look_xy.pop(goal.part, None)
+            if self._absent:
+                return
         for _ in range(2):
             if abs(env.bolt_points(goal.part)["axis"][2]) <= 0.3:
                 return
@@ -766,10 +788,18 @@ class EngineTwinPlanner:
         same = sum(1 for k in self.twin.kit_of.values() if k == self.twin.kit_of[goal.part])
         return not resting or same > 1
 
-    def _to_look(self, name: str):
+    def _upright(self, name: str) -> bool:
+        try:
+            env = self.twin.env
+            return env.task.part(name).part.shape == "bolt" and abs(float(env.part_pose(name)[1][2, 0])) > 0.3
+        except Exception:
+            return False
+
+    def _to_look(self, name: str, xy=None):
         """Bring the wrist camera straight over the part (a vertical ray: its xy does not depend on the
         part's height), at the transfer height and with the hand already turned for the grasp. Returns
-        False (no actions) for a part that is not lying on the table or cannot be reached."""
+        False (no actions) for a part that is not lying on the table or cannot be reached. `xy`: look
+        from straight above that table point instead (a blob seen near the part that fitted nothing)."""
         import data.expert as E
 
         ex, env = self.expert, self.twin.env
@@ -780,19 +810,25 @@ class EngineTwinPlanner:
                 return False
             if part.shape == "bolt":
                 ax = R[:, 0]
-                if 0.3 < abs(ax[2]) < 0.95:
+                if 0.3 < abs(ax[2]) < 0.95 and xy is None:
                     return False  # leaning on the block: the step-0 pose stands
                 yaw = math.atan2(ax[1], ax[0]) + math.pi / 2 if abs(ax[2]) <= 0.3 else 0.0
             else:
                 nrm = R[:, 2]
                 yaw = math.atan2(R[1, 0], R[0, 0]) if abs(nrm[2]) > 0.7 else math.atan2(nrm[1], nrm[0]) + math.pi / 2
             long = part.length + part.head_height if part.shape == "bolt" and abs(R[2, 0]) <= 0.3 else 0.0
+            if xy is not None:
+                # From straight above, whatever the hand's heading has to be for that; else as near as it gets.
+                for y in (yaw, 0.0, yaw + math.pi / 2, math.pi / 2):
+                    if (yield from self._look_from_above(np.asarray(xy, float)[:2], y, 0.0, strict=True)):
+                        return True
+                return (yield from self._look_from_above(np.asarray(xy, float)[:2], yaw, 0.0))
             return (yield from self._look_from_above(pos[:2], yaw, long))
         except Exception as exc:
             _log(f"look at {name} skipped ({exc!r})")
             return False
 
-    def _look_from_above(self, xy, yaw: float, long: float = 0.0):
+    def _look_from_above(self, xy, yaw: float, long: float = 0.0, strict: bool = False):
         """The moves that bring the wrist camera straight over table point `xy`, at the transfer height, the
         hand turned to `yaw`. Returns False (no actions) when the point cannot be reached. `long`: the length
         of a part lying there across the fingers: straight under the camera the point is ~54 px from the top
@@ -813,11 +849,12 @@ class EngineTwinPlanner:
         off = wrist_camera(q1).pos[:2] - xy  # camera relative to the palm, for this hand heading
         target = None
         most = float(np.clip((143.0 - 0.5 * long / 0.00117 - 18.0) / 89.0, 0.3, 1.0))
-        for frac in (most, 0.6 * most, 0.0):
+        for frac in ((most,) if strict else (most, 0.6 * most, 0.0)):  # strict: from straight above or not at all
             p2 = xy - frac * off
             zz = ex.reachable_z(p2, rot)
             if zz is not None:
                 target = np.array([p2[0], p2[1], zz])
+                self._look_frac = frac
                 break
         if target is None:
             return False
@@ -1182,10 +1219,17 @@ class EngineTwinPlanner:
             # How far the part may be from where the twin has it: a step-0 estimate is within ~2 cm; a bolt the
             # hand has just laid down, or anything after a failed attempt, can be further off.
             wide = self.replans > 0 or name in self._laid_down or getattr(tw.est_parts.get(name), "guess", False)
-            m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], tw.kit_of[name],
-                             dims, pos[:2], state, axis_hint=R[:, 0], why=why, kits=kits,
-                             max_shift=(0.5 * (part.length + part.head_height) + 0.03 if part.shape == "bolt" else 0.07)
-                             if wide else 0.035)
+            hint = self._look_xy.pop(name, None)  # this look is taken from straight above a blob seen before
+            near: list = []
+            shift = (0.5 * (part.length + part.head_height) + 0.03 if part.shape == "bolt" else 0.07) if wide else 0.035
+            if hint is not None:
+                m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], tw.kit_of[name],
+                                 dims, hint, state, axis_hint=R[:, 0], why=why, kits=kits, max_shift=0.03, near=near)
+                if m is not None:  # how far it is from where the twin has it
+                    m["shift_mm"] = round(1000 * float(np.linalg.norm(np.asarray(m["pos"][:2]) - pos[:2])), 1)
+            else:
+                m = measure_part(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], tw.kit_of[name],
+                                 dims, pos[:2], state, axis_hint=R[:, 0], why=why, kits=kits, max_shift=shift, near=near)
             net = self._net_look(obs, tw.kit_of[name], pos[:2]) if (m is None or part.shape == "bolt") else None
             if net is not None:
                 n_axis = np.asarray(net.get("axis") or [0.0, 0.0, 0.0], float)
@@ -1200,14 +1244,54 @@ class EngineTwinPlanner:
                     m = {"pos": [float(v) for v in net["pos"]], "axis": [float(v) for v in axis], "state": net["state"],
                          "blob_mm": [0.0, 0.0], "shift_mm": round(1000 * float(np.linalg.norm(np.asarray(net["pos"][:2]) - pos[:2])), 1),
                          "head_from": "network look"}
-            if m is not None and m["state"] == "standing" and name not in self._recentred \
-                    and (m.get("kit_id") or float(m.get("shift_mm") or 0.0) > 10.0):
-                # A bolt on its head seen from off-centre shows part of its shank, not the outline of its
-                # head: only its place is good. Take the place, and look again from straight above it; that
-                # look may change the size.
-                self._recentred.add(name)
+            from perception.fk import wrist_camera
+
+            under = np.asarray(wrist_camera(obs["proprio"]["joint_pos"]).pos[:2], float)  # the point straight below the camera
+            if m is not None and m["state"] == "standing" and self._recentred.get(name, 0) < 2 \
+                    and float(np.linalg.norm(np.asarray(m["pos"][:2], float) - under)) > 0.012:
+                # A bolt on its head seen from off-centre shows its shank and the top of it, not the outline
+                # of its head: neither its size nor its place is good. Look again from straight above the
+                # middle of what was seen (taken at half the bolt's height: within a fifth of the offset
+                # wherever on the bolt that point is); that look may change the size.
+                from perception.wrist_look import at_height
+
+                self._recentred[name] = self._recentred.get(name, 0) + 1
                 m.pop("kit_id", None)
+                if m.get("uv"):
+                    self._look_xy[name] = at_height(obs["proprio"]["joint_pos"], m["uv"],
+                                                    0.5 * (part.length + part.head_height))
                 self._again = name
+            if m is not None and m["state"] == "standing" and self._again != name \
+                    and float(np.linalg.norm(np.asarray(m["pos"][:2], float) - under)) <= 0.012:
+                # From straight above, a bolt on its head is the outline of its head: a round blob of another
+                # size is something else (a nut on edge beside it). Not this bolt; look for it elsewhere.
+                from perception.wrist_look import _size_error
+
+                err = _size_error(m, kits[m.get("kit_id") or tw.kit_of[name]])
+                if err > 0.15:
+                    why.append(f"the round blob {m['blob_mm']} mm is {100 * err:.0f} % off a bolt head")
+                    self._not_it.setdefault(name, []).append([float(m["pos"][0]), float(m["pos"][1])])
+                    m = None
+            taken = [np.asarray(env.part_pose(n)[0][:2], float) for n in tw.kit_of if n != name]
+            taken += [np.asarray(x, float) for x in self._not_it.get(name, [])]
+            near = [c for c in near if c[4] >= 150  # not a speck of the table's grain, not a known neighbour
+                    and all(np.linalg.norm(np.asarray(c[1]) - o) > 0.03 for o in taken)]
+            if m is None and near and self._recentred.get(name, 0) < 2:
+                d, xy, cut, uv, _ = min(near)
+                if (cut or d > 0.012) and d < shift + 0.06:
+                    # Something is there, but not seen whole or not from above (a bolt on its head looked at
+                    # from where it was believed to lie shows its shank and the top of it): look again from
+                    # straight above it; for a bolt, above the middle of the blob at half the bolt's height.
+                    if part.shape == "bolt" and not cut:
+                        from perception.wrist_look import at_height
+
+                        xy = at_height(obs["proprio"]["joint_pos"], uv, 0.5 * (part.length + part.head_height))
+                    self._recentred[name] = self._recentred.get(name, 0) + 1
+                    self._look_xy[name] = xy
+                    self._again = name
+                    _log(f"action {self.steps}: look at {name}: nothing fits from here ({'; '.join(why[-2:])}); "
+                         f"looking again from above the blob {1000 * d:.0f} mm away")
+                    return
             if m is not None and m.get("kit_id") and m["kit_id"] != tw.kit_of[name]:
                 if self._resize_part(name, m, obs):
                     self._absent = True  # the twin was rebuilt: the plan starts over on its goals
@@ -1219,7 +1303,10 @@ class EngineTwinPlanner:
                 nothing = bool(why) and all("no blob" in w for w in why)
                 # Nothing there at all, or something that fits no part of this kind while the twin holds a
                 # second part of the same class (a phantom or a misclassed neighbour): this one goes.
-                if (nothing or twice) and self._drop_part(name, obs):
+                # ... or the hand has already come up empty from this very spot and the look still finds no
+                # such part there: the same grasp would miss again.
+                missed = any(k == tw.kit_of[name] and float(np.linalg.norm(xy - pos[:2])) < 0.03 for k, xy in self._missed)
+                if (nothing or twice or missed) and self._drop_part(name, obs):
                     self._absent = True
                     return
                 _log(f"action {self.steps}: look at {name}: kept the estimate ({'; '.join(why[-2:])})")
@@ -1380,6 +1467,7 @@ class EngineTwinPlanner:
         self.twin.env.q_cmd = self.q_cmd.copy()
         self.parts_done, self.seats_done, self._measured = set(), set(), set()
         self._pocket_nuts, self._pressed = [], False
+        self._recentred, self._look_xy, self._again, self._not_it = {}, {}, None, {}
         self._describe(f"action {self.steps}: replan {self.replans} in {time.monotonic() - t0:.2f} s")
 
     # ---------------------------------------------------------------- sync

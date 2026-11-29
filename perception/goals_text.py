@@ -133,10 +133,10 @@ _PRE = [(r"[’`]", "'"), (r"\bit's head\b", "its head"), (r"\bin to\b", "into")
         (r"\bm ?(\d\d)(?:x\d+)?\b", r"#\1"), (r"\b(\d\d)[ -]?mm\b", r"#\1"), (r"\bthe (\d\d)\b(?! ?(?:cm|s\b|sec|deg|%))", r"the #\1"),
         (r"\b(in|into|to) the try\b", r"\1 the tray"), (r", than\b", ", then"), (r"\bthe to\b", "the two"),
         # Synonyms a hidden task may use for the kit's seats and parts (same kit, "similar phrasing").
-        (r"\b(?:bin|box|container|basket|catch[- ]?tray|parts tray)\b", "tray"),
+        (r"\b(?:bin|box|container|basket|catch[- ]?tray|parts (?:tray|bin|box|container|basket))\b", "tray"),
         (r"\b(?:hex(?:agonal)? )?(?:socket|recess|slot|cavity|cut-?out)s?\b", "hex pocket"),
         (r"\bhexagonal\b", "hex"),
-        (r"\b(?:opening|bore|aperture|through-hole)(s?)\b", r"hole\1"),
+        (r"\b(?:round )?(?:hole|opening|bore|aperture|through-hole)(s?)\b", r"hole\1"),
         (r"\b(?:cap )?screw(s?)\b", r"bolt\1"),
         # Resolve this relative clause before negation stripping removes the destination.
         (r"\b(bolt|nut|washer|one) (?:that|which) is neither (?:the )?(?:largest nor (?:the )?smallest|"
@@ -223,6 +223,34 @@ def _kit(parts: list[Part], kind: str) -> list[Part]:
     return main or cands
 
 
+_SIZE_ORDINAL = re.compile(
+    rf"\b(first|second|third|fourth) (bolt|nut|washer|hole|(?:hex )?pocket) "
+    r"(?:in (ascending|descending) (?:size order|order of size)|"
+    r"(?:when )?(?:sorted|ranked) (?:from )?(smallest to largest|largest to smallest))\b"
+)
+
+
+def _ranked_names(text: str, parts: list[Part]) -> str:
+    """Turn an explicitly size-ordered reference into a metric part or fixture seat."""
+    def replace(m: re.Match) -> str:
+        ordinal, noun, ordering, endpoints = m.groups()
+        if noun == "hole":
+            sizes = list(HOLE_SIZES)
+        elif noun.endswith("pocket"):
+            sizes = list(POCKET_SIZES)
+        else:
+            sizes = [p.size for p in parts if p.kind == noun]
+            if any(s is None or s <= 0 for s in sizes):
+                raise _Unsure
+        sizes.sort(reverse=ordering == "descending" or endpoints == "largest to smallest")
+        i = ("first", "second", "third", "fourth").index(ordinal)
+        if i >= len(sizes) or sizes.count(sizes[i]) != 1:
+            raise _Unsure
+        return f"#{sizes[i]} {noun}"
+
+    return _SIZE_ORDINAL.sub(replace, text)
+
+
 def _nearest(cands: list[Part], word: str, ref: str) -> list[Part]:
     far = word.startswith(("far", "fur"))
     if any(p.xy is None for p in cands):
@@ -296,7 +324,7 @@ def goals_from_text(instruction: str, parts: list[Part], tray_xy: tuple | None =
 
 
 def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
-    text = _strip_negations(_normalise(instruction))
+    text = _ranked_names(_strip_negations(_normalise(instruction)), parts)
     if re.search(r"\b(?:remove|unscrew|swap|out of)\b", text):
         raise _Unsure  # taking parts OUT of seats: not a placement these rules know
     by_id = {p.pid: p for p in parts}
@@ -388,7 +416,9 @@ def _parse(instruction: str, parts: list[Part]) -> list[Goal]:
         kind = m.lastgroup if m.lastgroup in dict(_TOKENS) else next(n for n, _ in _TOKENS if m.group(n) is not None)
         pos = m.start()
         if kind == "BREAK":
-            inherit()
+            # "Pick up the nut. Put it ...": its destination is still to come.
+            if not re.match(r"\s*(?:put|set|place|drop|carry|move) (?:it|them)\b", text[m.end():]):
+                inherit()
             state["open"], state["stand"] = None, False
             continue
         if kind in ("OF", "SUBJ", "BARE_NUM", "ALL"):

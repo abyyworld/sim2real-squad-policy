@@ -17,10 +17,10 @@ Measured (task 13, RM1-RM3):
 - Image cross-check (logged, not deciding): median saturation of the cyan pixels in the side views, max(left, right)
   <= 157 -> real (sim >= 172.5, real <= 142.3 on full views), but NOT robust on a partly visible fixture (half views:
   real up to 165, sim down to 150).
-- The action as briefed (nominal fixture + nominal side cameras) is HARMFUL on the kickoff data: the real fixture sat
-  50.3 mm closer to the robot than cell.json's nominal (network, 82/90 episodes within 8 mm of that), and the
-  network's part top-1 hits drop 19/90 -> 8/90. Keep RC_REAL_MODE off unless the organisers confirm the final's
-  fixture sits at cell.json's nominal pose relative to the robot.
+- v1's action (nominal fixture + nominal side cameras) was HARMFUL on the kickoff data: the real fixture sat 50.3 mm
+  closer to the robot than cell.json's nominal, and the network's part top-1 hits dropped 19/90 -> 8/90. v2
+  (fixture_and_cameras): the wrist estimate with the yaw locked to -90 deg, side PnP on it, never forced nominal, so
+  it holds whether or not the final's fixture sits at nominal. Gates and numbers: coord/tasks/13-sim-to-real.md.
 """
 
 from __future__ import annotations
@@ -122,18 +122,101 @@ def image_is_real(images: dict) -> bool | None:
     return x <= SIDE_CYAN_S_REAL[v]
 
 
-_LATCH: dict[str, bool] = {}  # episode_id -> decision taken at its first observation
+_LATCH: dict[str, bool] = {}  # episode_id -> decision taken at its step-0 observation
 
 
-def is_real(images: dict, joint_pos=None, episode_id: str | None = None) -> bool:
-    """True on the real cell. Decided by step-0 proprioception (latched per episode), never by the images alone."""
+def is_real(images: dict, joint_pos=None, episode_id: str | None = None, step: int | None = None) -> bool:
+    """True on the real cell. Decided ONCE per episode, at its step-0 observation, by proprioception (never by the
+    images), then latched: later observations (arm anywhere, maybe near home again) can't flip it."""
     if episode_id and episode_id in _LATCH:
         return _LATCH[episode_id]
-    p = proprio_is_real(joint_pos)
-    real = bool(p)
-    if episode_id and p is not None:
+    if step not in (0, None):
+        return False  # no step-0 evidence for this episode: stay in the simulator path
+    real = bool(proprio_is_real(joint_pos))
+    if episode_id:
         _LATCH[episode_id] = real
     return real
+
+
+# ------------------------------------------------------------------ real-mode fixture (v2)
+YAW = -np.pi / 2  # the real-arm final's fixture is square to the table (RULES.md; kickoff: 0.0 deg off, 90 episodes)
+
+
+def _wrist_points(dets: list[tuple], wrist) -> dict:
+    from .geometry import ray_plane
+    from .scene import FIXTURE_LOCAL, _best_fixture_dets
+
+    return {n: ray_plane(wrist, uv, FIXTURE_LOCAL[n][2]) for n, uv in _best_fixture_dets(dets).items()
+            if n in FIXTURE_LOCAL}
+
+
+def fit_fixed_yaw(points: dict, yaw: float = YAW) -> dict | None:
+    """Fixture xy with the yaw fixed: least squares of world = R(yaw) local + t over the seen keypoints."""
+    from .scene import FIXTURE_LOCAL
+
+    names = [n for n in points if n in FIXTURE_LOCAL]
+    if not names:
+        return None
+    c, s = np.cos(yaw), np.sin(yaw)
+    rot = np.array([[c, -s], [s, c]])
+    local = np.array([FIXTURE_LOCAL[n][:2] for n in names])
+    world = np.array([np.asarray(points[n])[:2] for n in names])
+    t = (world - local @ rot.T).mean(axis=0)
+    resid = np.linalg.norm(world - (local @ rot.T + t), axis=1)
+    return {"pos": [float(t[0]), float(t[1]), 0.0], "yaw": float(yaw), "residual_mm": float(resid.max() * 1000),
+            "points": len(names)}
+
+
+def refine_fixed_yaw(dets: dict, cams: dict, init: dict, yaw: float = YAW, f_scale_px: float = 3.0) -> dict:
+    """fit_fixture_views with the yaw held: (x, y) minimising every view's keypoint reprojection error (robust)."""
+    from scipy.optimize import least_squares
+
+    from .scene import FIXTURE_LOCAL, _best_fixture_dets, _fixture_world
+
+    obs = [(cams[v], n, uv) for v in dets if v in cams for n, uv in _best_fixture_dets(dets[v]).items()
+           if n in FIXTURE_LOCAL]
+    if len(obs) < 2:
+        return init
+    names = [n for _, n, _ in obs]
+
+    def resid(p):
+        w = _fixture_world(p[0], p[1], yaw, names)
+        out = []
+        for i, (cam, _, uv) in enumerate(obs):
+            proj, _ = cam.project(w[i:i + 1])
+            out.extend(proj[0] - uv)
+        return np.asarray(out)
+
+    sol = least_squares(resid, np.array(init["pos"][:2], float), loss="soft_l1", f_scale=f_scale_px, x_scale=[0.01, 0.01])
+    r = sol.fun.reshape(-1, 2)
+    return {**init, "pos": [float(sol.x[0]), float(sol.x[1]), 0.0], "yaw": float(yaw),
+            "reproj_px": float(np.median(np.linalg.norm(r, axis=1))), "points": len(obs)}
+
+
+def fixture_and_cameras(dets: dict, wrist, nominal_side: dict, nominal_fixture: dict,
+                        min_wrist_points: int = 4) -> tuple[dict, dict]:
+    """Real mode v2: the fixture from the WRIST view with the yaw locked to -90 deg (never forced to the nominal
+    pose: the kickoff's real fixture sat 50 mm from it), the side cameras by PnP on that fixture, then x/y refined
+    over every view with the yaw still locked. Too few wrist points: x/y from the side views (nominal cameras, yaw
+    locked); nominal only as the last resort, flagged `real_fallback`."""
+    from .scene import calibrate_from_fixture
+
+    fx = fit_fixed_yaw(_wrist_points(dets.get("wrist", []), wrist))
+    src = "wrist"
+    if fx is None or fx.get("points", 0) < min_wrist_points:
+        side = {v: dets[v] for v in ("left", "right") if v in dets}
+        init = {"pos": list(nominal_fixture["pos"]), "yaw": YAW}
+        fx2 = refine_fixed_yaw(side, dict(nominal_side), init)
+        if fx2 is not init:
+            fx, src = fx2, "side"
+        else:
+            fx, src = {"pos": list(nominal_fixture["pos"]), "yaw": float(YAW), "real_fallback": True}, "nominal"
+    cams = {"wrist": wrist}
+    for v in ("left", "right"):
+        cams[v], _ = calibrate_from_fixture(nominal_side[v], dets.get(v, []), fx)
+    if src != "nominal":
+        fx = refine_fixed_yaw(dets, cams, fx)
+    return {**fx, "real_mode": True, "real_source": src}, cams
 
 
 def mode() -> str:
@@ -141,14 +224,14 @@ def mode() -> str:
     return m if m in ("off", "auto", "on") else "off"
 
 
-def decide(images: dict | None, joint_pos=None, episode_id: str | None = None) -> bool:
-    """Whether this observation is handled in real mode (nominal fixture, nominal side cameras)."""
+def decide(images: dict | None, joint_pos=None, episode_id: str | None = None, step: int | None = None) -> bool:
+    """Whether this observation is handled in real mode (fixture_and_cameras instead of the free fit)."""
     m = mode()
     if m == "on":
         return True
     if m == "off":
         return False
     try:
-        return is_real(images or {}, joint_pos, episode_id)
+        return is_real(images or {}, joint_pos, episode_id, step)
     except Exception:  # noqa: BLE001 - never let the switch break the estimate
         return False

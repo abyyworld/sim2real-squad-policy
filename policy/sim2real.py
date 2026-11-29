@@ -83,6 +83,20 @@ def _hold(grip: float) -> dict[str, Any]:
     return {"type": "action_chunk", "actions": [{"type": "joint_delta", "values": [0.0] * 6, "gripper": grip}]}
 
 
+REAL_MODES = ("off", "auto")  # policy.json "real_mode"; RC_REAL_MODE (env, wins) may also be "on" for a known real run
+
+
+def _is_real_episode(episode_id: str, obs: dict[str, Any]) -> bool:
+    """perception/real_mode.decide on this episode's first observation; False when off or not importable."""
+    if (os.environ.get("RC_REAL_MODE") or "off").strip().lower() == "off":
+        return False
+    try:
+        from perception.real_mode import decide
+    except ImportError:
+        return False
+    return decide(None, (obs.get("proprio") or {}).get("joint_pos"), episode_id, obs.get("step"))
+
+
 class Session:
     """One episode: producer thread + action queue, our commanded target, replies by step."""
 
@@ -104,6 +118,13 @@ class Session:
         self.max_act_ms = 0.0
         self.waited = 0.0  # s this episode's replies have blocked waiting for the planner (capped at WAIT_CAP_S)
         self.wait_capped = False
+        # Real-arm mode (perception/real_mode.py; policy.json "real_mode" / RC_REAL_MODE, default off): decided once
+        # from the step-0 proprioception and latched. On the real arm every reply uses the short wait, whatever
+        # wait_ms says: the arm needs fast replies (the long wait is for the simulator's step counting).
+        self.real = _is_real_episode(episode_id, obs)
+        if self.real:
+            _log(f"{episode_id}: REAL ARM (step-0 proprio): fixture from the wrist with the yaw locked, "
+                 f"/act wait {1e3 * WAIT_FLOOR_S:.0f} ms")
         # newest observation for closed-loop planners, with the target we have really commanded ("_target")
         self.latest: tuple[int, dict] = (int(obs.get("step", 0)), {**obs, "_target": self.q_cmd.tolist()})
         self.created = time.monotonic()
@@ -185,9 +206,10 @@ class Session:
             self.guard_holds = 0
             with self.cond:
                 if not self.queue and not self.finished and not self.carry.any():
-                    timeout = WAIT_S
-                    if WAIT_S > WAIT_FLOOR_S:  # a long wait is on: never past the episode's blocking cap
-                        timeout = max(WAIT_FLOOR_S, min(WAIT_S, WAIT_CAP_S - self.waited))
+                    wait_s = WAIT_FLOOR_S if self.real else WAIT_S
+                    timeout = wait_s
+                    if wait_s > WAIT_FLOOR_S:  # a long wait is on: never past the episode's blocking cap
+                        timeout = max(WAIT_FLOOR_S, min(wait_s, WAIT_CAP_S - self.waited))
                         if self.waited >= WAIT_CAP_S and not self.wait_capped:
                             self.wait_capped = True
                             _log(f"{self.episode_id}: step {step}: blocked {self.waited:.1f} s for the planner in "
@@ -258,7 +280,14 @@ class Sim2RealPolicy(Policy):
                 WAIT_S = min(max(float(self.config["wait_ms"]), 0.0) / 1000.0, WAIT_CAP_S)
             except (TypeError, ValueError):
                 _log(f"policy.json wait_ms {self.config['wait_ms']!r} is not a number; keeping {1e3 * WAIT_S:.0f} ms")
-        _log(f"mode {self.mode}, chunk {CHUNK}, wait {1e3 * WAIT_S:.0f} ms, weights {weights_dir()}")
+        if not os.environ.get("RC_REAL_MODE") and self.config.get("real_mode") is not None:
+            rm = str(self.config["real_mode"]).strip().lower()
+            if rm in REAL_MODES:
+                os.environ["RC_REAL_MODE"] = rm  # perception.estimator reads the same switch
+            else:
+                _log(f"policy.json real_mode {self.config['real_mode']!r} is not one of {REAL_MODES}; real mode off")
+        real = (os.environ.get("RC_REAL_MODE") or "off").strip().lower()
+        _log(f"mode {self.mode}, chunk {CHUNK}, wait {1e3 * WAIT_S:.0f} ms, real mode {real}, weights {weights_dir()}")
         sources.prepare(self.mode, self.config, weights_dir())
         if self.mode == "smolvla" and not sources._VLA:  # the checkpoint did not load: a VLA that holds scores 0
             _log("!!! MODE FALLBACK: smolvla did not load; USING estimate with the classical detector !!!")

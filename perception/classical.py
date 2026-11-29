@@ -842,6 +842,21 @@ NUT_DIMS = {"nut_m24": (0.036, 0.0416, 0.0215), "nut_m30": (0.046, 0.0531, 0.025
 # measured across-sight blob width vs the rectangle model at the true axis (training seeds): width = k * model + b
 NUT_WIDTH_GAIN = {"left": (1.0, 0.0), "other": (1.0, 0.0)}
 NUT_EDGE_TOP = {"nut_m24": 0.0345, "nut_m30": 0.0425, "nut_m36": 0.0505}
+# Every nut's across flats / thickness (engine manifest), for the fallbacks below. On-edge DETECTION stays with the
+# big nuts of NUT_DIMS; these only keep an on-edge label on a small nut (from another detector) from crashing.
+NUT_AF_T = {"nut_m12": (0.018, 0.0108), "nut_m16": (0.024, 0.0148), "nut_m20": (0.030, 0.018),
+            "nut_m24": (0.036, 0.0215), "nut_m30": (0.046, 0.0256), "nut_m36": (0.055, 0.031)}
+
+
+def nut_centre_z(cls: str, state: str) -> float:
+    """Centre height of a nut at rest. scene.PART_CENTRE_Z when it has the row (it has no on_edge row for
+    M12 / M16 / M20); else on edge = AF/2 - 0.06 mm (the engine's settled poses: M12 8.94, M16 11.94,
+    M20 14.94 mm), flat = half the thickness."""
+    row = PART_CENTRE_Z.get(cls, {})
+    if state in row:
+        return float(row[state])
+    af, th = NUT_AF_T.get(cls, (0.03, 0.018))
+    return af / 2 - 0.00006 if state == "on_edge" else float(row.get("flat", th / 2))
 
 
 def _perp_width(f: dict, cam: Camera, xy, z: float) -> tuple[float, np.ndarray]:
@@ -880,7 +895,7 @@ def nut_pose_3d(part: dict, cls: str, cams: dict[str, Camera], left: list[dict] 
              if (cls, "flat") in HEIGHT_MODEL and (cls, "on_edge") in HEIGHT_MODEL else NUT_EDGE_TOP[cls])
     if top < split:
         return {"kit_id": cls, "state": "flat", "top": top, "axis": np.array([0.0, 0.0, 1.0]), "xy": xy}
-    zc = PART_CENTRE_Z[cls]["on_edge"]
+    zc = nut_centre_z(cls, "on_edge")
     meas = []
     for v, f in [("left", fl), *[(v, f) for v, f in part["views"].items() if v in cams and v != "left"]]:
         if f.get("touch"):
@@ -904,9 +919,9 @@ def nut_keypoint_fit(xy, cls: str, cams: dict[str, Camera], boxes: dict[str, lis
     plane) in every view with a matching box, two ways: on edge (vertical face plane, centre at the on-edge
     height; free: plane azimuth, in-plane turn) and flat (horizontal face, flat height; free: turn).
     Returns {axis (on edge), err_edge, err_flat} in px^2, or None without a box. Axis 2 deg median on renders."""
-    half = NUT_DIMS[cls][0] / 2
-    ce = np.array([xy[0], xy[1], PART_CENTRE_Z[cls]["on_edge"]])
-    cf = np.array([xy[0], xy[1], PART_CENTRE_Z[cls]["flat"]])
+    half = NUT_AF_T[cls][0] / 2
+    ce = np.array([xy[0], xy[1], nut_centre_z(cls, "on_edge")])
+    cf = np.array([xy[0], xy[1], nut_centre_z(cls, "flat")])
     psi = np.radians(np.arange(0.0, 180.0, 1.0))[:, None]
     t = np.radians(np.arange(0.0, 360.0, 3.0))[None, :]
     err = np.zeros((psi.shape[0], t.shape[1]))
@@ -973,12 +988,12 @@ def refine_scene(scene, info: dict, max_dist: float = 0.05):
         p = min(cands, key=lambda p: float(np.linalg.norm(np.subtract(p.pos[:2], n["xy"]))))
         if float(np.linalg.norm(np.subtract(p.pos[:2], n["xy"]))) > max_dist:
             continue
-        z = PART_CENTRE_Z[n["kit_id"]][n["state"]]
+        z = nut_centre_z(n["kit_id"], n["state"])
         p.pos = [float(p.pos[0]), float(p.pos[1]), float(z)]
         p.state = n["state"]
         p.axis = [float(x) for x in n["axis"]]
         if n["state"] == "on_edge":  # faces: half the thickness either way along the hole axis
-            half = NUT_DIMS[n["kit_id"]][2] / 2
+            half = NUT_AF_T.get(n["kit_id"], (0.03, 0.018))[1] / 2
             c = np.array(p.pos)
             p.keypoints = {**p.keypoints, "centre": c.tolist(), "face_a": (c + half * n["axis"]).tolist(),
                            "face_b": (c - half * n["axis"]).tolist()}
@@ -1192,20 +1207,37 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
 
     new_spots = [g for g in goal_table if not on_fixture(g)
                  and all(float(np.linalg.norm(np.asarray(p["xy"]) - g)) > 0.03 for p in parts)]
+    # A "moved" part whose blob is still within 6 cm of where it started has not moved: its blob changed because
+    # something was put ON it (a washer around a standing bolt). It is the base, not a goal part.
+    bases = []
+    for i in list(unplaced):
+        near = [g for g in new_spots if float(np.linalg.norm(g - np.asarray(parts[i]["xy"]))) < 0.06]
+        if near:
+            unplaced.remove(i)
+            moved.discard(i)
+            forced.pop(i, None)
+            bases.append(i)
+            new_spots = [g for g in new_spots if not any(g is n for n in near)]
     stay_bolts = [i for i in range(len(parts)) if i not in moved and i not in forced
                   and max(parts[i]["ll"], key=parts[i]["ll"].get).startswith("bolt")]
     for i in unplaced:
         cls = forced[i]
         ring_part = cls.split("_")[0] in ("washer", "nut")
-        if ring_part and stay_bolts and (G.washer_on_bolt_asked(instruction) or not new_spots):
-            j = min(stay_bolts, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - parts[i]["xy"])))
-            bolt_cls = max((c for c in _ALL_CLASSES if c.startswith("bolt")), key=lambda c: parts[j]["ll"][c])
-            targets.append({"kit_id": cls, "seat": "", "on": bolt_cls, "pose": "", "conf": 0.7})
+        if ring_part and (bases or (stay_bolts and (G.washer_on_bolt_asked(instruction) or not new_spots))):
+            j = min(bases or stay_bolts, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - parts[i]["xy"])))
+            base_cls = max((c for c in _ALL_CLASSES if c.startswith("bolt")), key=lambda c: parts[j]["ll"][c])
+            targets.append({"kit_id": cls, "seat": "", "on": base_cls, "pose": "", "conf": 0.7})
         elif new_spots:
             g = min(new_spots, key=lambda g: float(np.linalg.norm(g - np.asarray(parts[i]["xy"]))))
             new_spots = [x for x in new_spots if x is not g]
-            targets.append({"kit_id": cls, "seat": "table", "on": "", "pose": "", "conf": 0.6,
-                            "point": np.r_[g, 0.0]})
+            near_bolt = [j for j in stay_bolts if float(np.linalg.norm(np.asarray(parts[j]["xy"]) - g)) < 0.07]
+            if ring_part and near_bolt:  # the "new" blob is the ring around a bolt that stayed where it was
+                j = min(near_bolt, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - g)))
+                base_cls = max((c for c in _ALL_CLASSES if c.startswith("bolt")), key=lambda c: parts[j]["ll"][c])
+                targets.append({"kit_id": cls, "seat": "", "on": base_cls, "pose": "", "conf": 0.7})
+            else:
+                targets.append({"kit_id": cls, "seat": "table", "on": "", "pose": "", "conf": 0.4,
+                                "point": np.r_[g, 0.0]})
     if not moved and G.washer_on_bolt_asked(instruction) and not any(t["kit_id"].startswith("washer") for t in targets):
         def best(prefix):  # no goal evidence at all (e.g. no goal views): the instruction alone
             c = kind_classes(prefix)

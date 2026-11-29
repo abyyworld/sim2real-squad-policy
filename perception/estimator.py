@@ -57,11 +57,12 @@ def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tu
                           real: bool = False) -> SceneEstimate:
     """The geometry half, testable without the network: per-view detections [(channel, u, v, score)] of
     the scene and of the goal views -> SceneEstimate. `real` (perception/real_mode.py, off unless RC_REAL_MODE):
-    the real-arm final's fixture is fixed at its nominal pose, so use it and the nominal side cameras (no PnP)."""
+    the fixture from the wrist with the yaw locked to -90 deg and side PnP on it (never forced to nominal)."""
     wrist = wrist_camera(joint_pos)
-    if real:
-        fx = {**FIXTURE_NOMINAL, "real_mode": True}
-        cams = {"wrist": wrist, "left": NOMINAL_SIDE["left"], "right": NOMINAL_SIDE["right"]}
+    if real:  # perception/real_mode.py v2: wrist fixture with the yaw locked, side PnP on it, never forced nominal
+        from .real_mode import fixture_and_cameras
+
+        fx, cams = fixture_and_cameras(dets, wrist, NOMINAL_SIDE, FIXTURE_NOMINAL, MIN_WRIST_FIXTURE_POINTS)
     else:
         fx = fixture_from_wrist(dets.get("wrist", []), wrist)
         if fx is None or fx.get("points", 0) < MIN_WRIST_FIXTURE_POINTS:
@@ -69,7 +70,7 @@ def scene_from_detections(dets: dict[str, list[tuple]], gdets: dict[str, list[tu
         cams = {"wrist": wrist}
         for v in ("left", "right"):
             cams[v], _ = calibrate_from_fixture(NOMINAL_SIDE[v], dets.get(v, []), fx)
-    if not fx.get("nominal"):
+    if not fx.get("nominal") and not fx.get("real_mode"):  # real mode refines x/y itself, yaw locked
         fx = fit_fixture_views({k: dets[k] for k in dets if k in cams}, cams, init=fx) or fx
     parts = parts_from_wrist(dets, cams)
     gcams = {"wrist": wrist_camera(GOAL_Q), "left": cams["left"], "right": cams["right"]}
@@ -86,7 +87,7 @@ def _real(images: dict, obs: dict | None = None) -> bool:
     from .real_mode import decide
 
     obs = obs or {}
-    return decide(images, (obs.get("proprio") or {}).get("joint_pos"), obs.get("episode_id"))
+    return decide(images, (obs.get("proprio") or {}).get("joint_pos"), obs.get("episode_id"), obs.get("step"))
 
 
 class Estimator:
@@ -152,6 +153,13 @@ class Estimator:
                                   obs["proprio"]["joint_pos"], str(obs.get("instruction") or ""))
             if t is not None:
                 scene.targets = t
+            # kp-training: kit id second opinion from the classical part at the same spot (net_post.fuse_classical).
+            # v3 ONLY: unseen random goal parts 80.2/70.1% -> 83.5/75.5%; with v5 it is neutral to -4, so keep it off.
+            fuse = os.environ.get("RC_NET_FUSE", "0")
+            if fuse not in ("", "0", "off"):
+                from .net_post import fuse_classical
+
+                scene = fuse_classical(scene, info, table="v3" if fuse == "1" else fuse)
         return scene
 
 

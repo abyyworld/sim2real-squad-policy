@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -499,7 +500,7 @@ def with_text_goals(scene, obs: dict[str, Any]):
     if text:
         text = _which_part_from_image(text, scene.targets, instruction)
         text = _views_win_where(text, scene.targets, instruction, scene.parts)
-        text = _keep_image_seats(text, scene.targets, instruction)
+        text = _keep_image_seats(text, scene.targets, instruction, scene.parts)
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
              f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
         scene.targets = text
@@ -514,7 +515,7 @@ def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None) -
     if not text:
         return [dict(t) for t in image]
     text = _views_win_where(_which_part_from_image(text, image, instruction), image, instruction, parts)
-    return _keep_image_seats(text, image, instruction)
+    return _keep_image_seats(text, image, instruction, parts)
 
 
 # The instruction names the seat itself ("the M30 pocket", "the largest hole", "the middle hex pocket"): the
@@ -575,13 +576,38 @@ def _views_win_where(text: list[dict], image: list[dict], instruction: str, part
     return out
 
 
-def _keep_image_seats(text: list[dict], image: list[dict], instruction: str = "") -> list[dict]:
+_TRAY_MOVE = re.compile(
+    r"(?:put|place|drop|carry|move|set) (?:the |a )?(bolt|nut|washer) "
+    r"(?:over to|to|into|inside|in|onto|on) the tray")
+
+
+def _explicit_tray_moves(goals: list[dict], instruction: str, parts: list) -> bool:
+    """Every clause explicitly sends its one uniquely detected mover to the tray."""
+    if not goals or any(g.get("seat") != "tray" for g in goals):
+        return False
+    sentence = " ".join(instruction.lower().split()).rstrip(".")
+    clauses = re.split(r"(?:,? (?:and then|and|then) |[.;] )", sentence)
+    if len(clauses) != len(goals):
+        return False
+    for clause, goal in zip(clauses, goals):
+        move = _TRAY_MOVE.fullmatch(clause)
+        if not move:
+            return False
+        kits = [p.kit_id for p in parts if p.kit_id.startswith(move[1] + "_")]
+        if kits != [goal.get("kit_id")]:
+            return False
+    return True
+
+
+def _keep_image_seats(text: list[dict], image: list[dict], instruction: str = "", parts=None) -> list[dict]:
     """The goal views are precise about holes and pockets (a part seated in the fixture, conf ~2) and noisy about
     the tray (the spurious (part, tray) goals of run #113). L2wt (4abdb03): on a two-goal instruction the parser
     sent the M24 bolt to the tray and dropped the M36 nut, while the views had the bolt in bore_m24. So: an image
     goal into a hole or pocket wins over a text tray goal for the same part, and one the text misses is added
     after the text goals. Tray goals still come from the text only."""
     out = [dict(t) for t in text]
+    if parts is not None and _explicit_tray_moves(out, instruction or "", parts):
+        return out
     for i in image or []:
         seat, kit = str(i.get("seat") or ""), i.get("kit_id")
         if not seat or seat == "tray" or float(i.get("conf", 0)) < 1.0:

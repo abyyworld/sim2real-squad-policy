@@ -1195,7 +1195,9 @@ class Expert:
     def _hole_release_dz(self, goal, seated_pos: np.ndarray) -> list[float]:
         """Release heights above the seated pose for a bolt into a bore (see ExpertParams.hole_release)."""
         low = list(self.p.release_hole)
-        if self.p.hole_release == "low":
+        if self.p.hole_release == "low" or goal.on:
+            # Through a washer: the tip meets the washer's plain hole (no chamfer) before the bore's cone, so an entry
+            # release lands it on the washer (bolt-through-washer, plain: 162 -> 136/180): hold it through.
             return low
         part = self.scene.part_spec(goal.part)
         top = self.scene.seat(goal.seat).top_z + (self.scene.part_spec(goal.on).thickness if goal.on else 0.0)

@@ -141,9 +141,16 @@ def _looks_like(m: dict, dims: dict) -> bool:
     return m.get("hex", 0.0) < 0.35 and m.get("hole", 0.0) >= 0.12  # washer
 
 
+def at_height(joint_pos, uv, z: float) -> list[float]:
+    """The table xy of image point `uv` if what it shows is `z` above the table."""
+    p = _plane_points(wrist_camera(joint_pos), np.asarray([uv[0]], float), np.asarray([uv[1]], float), float(z))[0]
+    return [float(p[0]), float(p[1])]
+
+
 def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_xy, state: str = "",
                  exclude: np.ndarray | None = None, axis_hint=None, why: list | None = None,
-                 kits: dict | None = None, max_shift: float = MAX_SHIFT, z_base: float = 0.0) -> dict | None:
+                 kits: dict | None = None, max_shift: float = MAX_SHIFT, z_base: float = 0.0,
+                 near: list | None = None) -> dict | None:
     """See the module docstring. `why` (a list) receives the reasons when the result is None. Two brightness
     levels: the strict one keeps neighbours apart, the loose one keeps a dim threaded shank in one piece.
     The blobs are taken nearest first: the part is the nearest blob that passes as a part of this kind.
@@ -152,7 +159,9 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
     12 %, or is not this kind of part: a ring where a nut was believed) and fits another kit part within 6 %,
     of any kind, the result carries that part's "kit_id".
     `z_base`: the height of the surface the part lies on (0 = the table; a seat's floor or the block's top for
-    a part on the fixture), so its blob is scaled at the right distance; flat parts only then."""
+    a part on the fixture), so its blob is scaled at the right distance; flat parts only then.
+    `near` (a list) receives (distance, [x, y], cut by the image border, [u, v], pixels) of every blob within reach of the
+    believed position, whatever it is: where to look again from straight above when nothing fits from here."""
     why = why if why is not None else []
     state = (state or "").lower()
     if dims["shape"] == "bolt" and state == "leaning":
@@ -184,13 +193,20 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
         cands = []
         for b in _blob_candidates(_mask(rgb, exclude, level)):
             b["value"], b["table"] = value, table
-            dist = float(np.linalg.norm(_plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)).mean(0) - believed))
+            centre = _plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)).mean(0)
+            dist = float(np.linalg.norm(centre - believed))
             if dist < reach:
                 cands.append((dist, b))
+                if near is not None and level == 45.0:  # the strict level only: the loose one also takes sunlit table
+                    near.append((dist, [float(centre[0]), float(centre[1])], bool(b["edge"]),
+                                 [float(np.mean(b["u"])), float(np.mean(b["v"]))], int(b["area"])))
         seen = seen or bool(cands)
         for _, b in sorted(cands, key=lambda c: c[0]):
             own = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(dims)), dims, believed,
                        z_base + _z_mid(dims), axis_hint, why, max_shift)
+            if own is not None and own["state"] == "standing" and level != 45.0:
+                why.append(f"round blob {own['blob_mm']} mm only on the loose level: not metal")
+                own = None  # a bolt's head and tip are bright metal; a round patch this dim is sunlit table
             own_err = _size_error(own, dims) if own is not None else 9.9
             if own is not None and own["state"] == "flat" and not _looks_like(own, dims):
                 own_err = max(own_err, 0.5)  # the right size but not this kind of part (a ring taken for a nut)
@@ -200,6 +216,8 @@ def measure_part(rgb: np.ndarray, joint_pos, kit_id: str, dims: dict, believed_x
             for kid, d in others:
                 m = _fit(cam, b, _plane_points(cam, b["u"], b["v"], z_base + _z_mid(d)), d, believed,
                          z_base + _z_mid(d), axis_hint, [], max_shift)
+                if m is not None and m["state"] == "standing" and level != 45.0:
+                    continue
                 if m is not None and _looks_like(m, d) and (d["shape"] == dims["shape"] or m["state"] == "flat"):
                     err = _size_error(m, d)
                     if best is None or err < best[0]:
@@ -279,7 +297,8 @@ def _fit(cam, b: dict, pts: np.ndarray, dims: dict, believed: np.ndarray, z_mid:
     c, major, minor, q, qm = _extent(pts)
     length, width = float(np.ptp(q)), float(np.ptp(qm))
     hole = 1.0 - b["area"] / max(b["filled"], 1)
-    out: dict = {"blob_mm": [round(1000 * length, 1), round(1000 * width, 1)], "hole": round(hole, 3)}
+    out: dict = {"blob_mm": [round(1000 * length, 1), round(1000 * width, 1)], "hole": round(hole, 3),
+                 "uv": [float(np.mean(b["u"])), float(np.mean(b["v"]))]}
     if b["edge"]:
         why.append(f"blob {out['blob_mm']} mm cut by the image border")
         return None  # its centre would be biased

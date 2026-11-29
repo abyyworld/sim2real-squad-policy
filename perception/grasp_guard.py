@@ -98,11 +98,16 @@ def recover(planner, goal):
     st["tries"][name] = st["tries"].get(name, 0) + 1
     st["fired"] += 1
     ex, tw, env = planner.expert, planner.twin, planner.twin.env
-    yield from ex.gripper(1.0, 4)  # the twin's part drops from its hand here; the real hand was empty already
+    planner._diverged = 0
+    # The twin's part drops from its hand here; the real hand was empty already. Until both hands are open the twin's
+    # own empty-hand counter keeps rising, and the caller's _checked() would turn it into a full replan before this
+    # recovery could act (G36-on: 14 detections, 0 recoveries): it is expected here, so it is held at 0.
+    yield from _quiet(planner, ex.gripper(1.0, 4))
     palm, prot = ex.fk(env.target)
     if palm[2] < E.SAFE_Z - 0.01:
-        yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
-    yield from planner._flush_motion()
+        yield from _quiet(planner, ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT))
+    yield from _quiet(planner, planner._flush_motion())
+    planner._diverged = 0
     rest = st["rest"].get(name)
     if rest is not None:
         _set_rest(planner, name, rest)
@@ -114,6 +119,18 @@ def recover(planner, goal):
         planner._measured.add(name)  # the goal's own look would only repeat this one
     st["recovered_goals"].append(name)
     return True
+
+
+def _quiet(planner, gen):
+    """The actions of `gen`, with the twin's gripper-divergence counter held at 0 (the mismatch is expected while the
+    hand opens after a miss); the arm-blocked check stays live."""
+    while True:
+        try:
+            a = next(gen)
+        except StopIteration as stop:
+            return stop.value
+        planner._diverged = 0
+        yield a
 
 
 def _set_rest(planner, name: str, rest) -> None:

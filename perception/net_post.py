@@ -32,8 +32,10 @@ CENTRE = {INDEX[(c, "centre")]: c for c in PART_CLASSES}
 
 def cameras(dets: dict[str, list[tuple]], joint_pos, real: bool = False) -> dict[str, Camera]:
     wrist = wrist_camera(joint_pos)
-    if real:  # real-arm mode (perception/real_mode.py): nominal fixture -> nominal side cameras, no PnP
-        return {"wrist": wrist, "left": NOMINAL_SIDE["left"], "right": NOMINAL_SIDE["right"]}
+    if real:  # real-arm mode (perception/real_mode.py v2): yaw-locked wrist fixture, side PnP on it
+        from .real_mode import fixture_and_cameras
+
+        return fixture_and_cameras(dets, wrist, NOMINAL_SIDE, FIXTURE_NOMINAL, MIN_WRIST_FIXTURE_POINTS)[1]
     fx = fixture_from_wrist(dets.get("wrist", []), wrist)
     if fx is None or fx.get("points", 0) < MIN_WRIST_FIXTURE_POINTS:
         fx = dict(FIXTURE_NOMINAL)
@@ -77,8 +79,15 @@ WASHER_DIMS = {"washer_m12": (0.024, 0.013, 0.0025), "washer_m16": (0.030, 0.017
 
 
 def face_gaps(xyz, dets: dict[str, list[tuple]], cams: dict, reach_m: float = 0.045) -> list[dict]:
-    """Raw evidence for "ring or hexagon": how far apart the network puts the two FACE centres of the nut or
-    washer at world point xyz, in every view that shows both.
+    """DIAGNOSTIC ONLY, not a check: how far apart the network puts the two FACE centres of the nut or washer at
+    world point xyz, in every view that shows both. Measured (v3, 4,390 + 1,650 held-out nuts and washers): the
+    gap follows what the network BELIEVES the part is, not what it is. A washer whose nut channels fire gets a
+    nut's thickness drawn on it (median 12-16 mm, under 7 mm in 0-2% of views); a nut whose washer channels fire
+    gets 2.5-3 mm. When the family is right the gap is accurate (nut M24 21.6 mm for 21.5, washer M33 4.7 for
+    5.0), which only shows the keypoints are consistent with the label. So this cannot correct a ring read as a
+    hexagon; independent evidence has to come from the pixels (the classical blob at that spot).
+
+    The idea it tested:
 
     A washer's outer diameter is the width across flats of a nut one or two sizes up (washer M12 24 mm = nut M16,
     M16 30 = nut M20, M20 37 ~ nut M24 36, M33 60 ~ nut M36 55), so from above the footprints match and the label
@@ -202,6 +211,8 @@ def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_p
            min_votes: float = 0.5, merge_m: float = 0.03, virtual: bool = True, dup_m: float = 0.025,
            real: bool = False, metric: bool | str = False, info: dict | None = None) -> dict[str, list[tuple]]:
     cams = cameras(dets, joint_pos, real)
+    if info is not None:
+        info["wrist_cam"] = cams["wrist"]  # finish() re-cuts keypoint rays with it
     sides = [v for v in ("left", "right") if v in dets]
     wrist = dets.get("wrist", [])
     keep_other = [p for p in wrist if p[0] not in CENTRE]
@@ -323,29 +334,161 @@ def classical_targets(images: dict, goal_images: dict, joint_pos, instruction: s
     the network's own reading (an extra seat target in 11.2 / 20.0% of episodes), 96.7 / 95.5% with this reader
     on the same network scene (0 extra seat targets); each target's kit is a part of the network's scene in
     97.0 / 94.5% of episodes. Costs one classical pass (about 0.2-1 s on CPU), once per episode."""
+    _CLASSICAL.clear()  # never leave an earlier observation's parts for fuse_classical
     if not goal_images:
         return None
     try:
         from .classical import detect
 
-        info = detect(images, goal_images, joint_pos, NOMINAL_SIDE, instruction=instruction)[2]
+        cdets, cgdets, info = detect(images, goal_images, joint_pos, NOMINAL_SIDE, instruction=instruction)
     except Exception as exc:  # noqa: BLE001 - never take the policy down over the goal reader
         print(f"[net_post] classical goal reader failed ({exc!r}): keeping the network's targets", flush=True)
         return None
+    try:  # the classical detector's own scene of this pass, for fuse_classical (free: the pass is already paid)
+        from .classical import refine_scene
+        from .estimator import scene_from_detections
+
+        _CLASSICAL["parts"] = list(refine_scene(scene_from_detections(cdets, cgdets, joint_pos), info).parts)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[net_post] classical scene not built ({exc!r}): no second opinion on kit ids", flush=True)
     if "targets" not in info:
         return None
     return [{k: t[k] for k in ("kit_id", "seat", "on", "pose", "conf", "order") if k in t} for t in info["targets"]]
 
 
-def finish(scene, info: dict | None, low_conf: float = 0.5, near_m: float = 0.015):
-    """Mark the parts a planner should LOOK at before acting on them: `part.guess = True` (the engine twin's look
+_CLASSICAL: dict = {}  # "parts": the classical detector's parts from the last classical_targets pass
+
+
+def _conf_bin(c) -> int:
+    return 0 if c is None or c < 0.5 else 1 if c < 0.8 else 2 if c < 0.9 else 3
+
+
+def fuse_classical(scene, info: dict | None = None, table: str | dict = "v3", classical_parts: list | None = None,
+                   near_m: float = 0.03, margin: float = 0.1):
+    """Second opinion on every part's kit id from the classical detector's part at the same spot.
+
+    Why: the network learned the sizes and families of OUR 47 tasks' layouts. On 102 unseen random tasks it reads
+    a small washer as the nut with the same footprint (washer M12 = nut M16 = 24 mm: 157 of 503 small washers)
+    and goes one size off on nuts and bolts; its own keypoints cannot check that (face_gaps: they follow the
+    label). The classical detector measures the blob, so its errors are different ones: either detector is right
+    on 84-87% of parts there, the network alone on 64-77%.
+    Rule: where both see a part within near_m and name it differently, keep the label with the higher held-out
+    precision P(right | detector, label, confidence bin) (perception/fuse_table.py), the classical one only if it
+    wins by `margin`. A relabelled part keeps its spot (the wrist ray re-cut at the new kit's resting height),
+    loses its keypoints, and gets `fused_from` = the network's label. Parts only one detector sees are untouched.
+    Held-out, v3, table fitted without the scored tasks: goal parts right 80.2 / 70.1% -> 83.5 / 73.4% on unseen
+    random tasks (all parts 77.5 / 64.3% -> 80.4 / 76.4%), 99.9 / 99.2% -> 99.9 / 99.1% on our 47 tasks.
+    classical_parts: default = the parts of the last classical_targets pass (same images). Returns the scene."""
+    cparts = _CLASSICAL.get("parts") if classical_parts is None else classical_parts
+    if not cparts:
+        return scene
+    if isinstance(table, str):
+        try:
+            from .fuse_table import TABLES
+
+            table = TABLES[table]["all"]
+        except Exception as exc:  # noqa: BLE001
+            print(f"[net_post] no fusion table {table!r} ({exc!r}): kit ids left as the network read them", flush=True)
+            return scene
+    cam = (info or {}).get("wrist_cam")
+    for p in scene.parts:
+        near = [(float(np.hypot(p.pos[0] - q.pos[0], p.pos[1] - q.pos[1])), q) for q in cparts]
+        d, q = min(near, key=lambda x: x[0])
+        if d > near_m or q.kit_id == p.kit_id or q.kit_id not in PART_CENTRE_Z:
+            continue
+        pn = table.get(f"n|{p.kit_id}|{_conf_bin(p.conf)}", 0.5)
+        pc = table.get(f"c|{q.kit_id}|{_conf_bin(q.conf)}", 0.5)
+        if pc <= pn + margin:
+            continue
+        heights = PART_CENTRE_Z[q.kit_id]
+        same_family = q.kit_id.split("_")[0] == p.kit_id.split("_")[0]
+        state = p.state if p.state in heights else (q.state if q.state in heights else min(heights, key=heights.get))
+        z = heights[state]
+        if cam is not None:  # same pixel, the new kit's height
+            r = np.asarray(p.pos, float) - cam.pos
+            pos = cam.pos + r * ((z - cam.pos[2]) / r[2])
+        else:
+            pos = np.array([p.pos[0], p.pos[1], z])
+        p.fused_from = p.kit_id
+        p.kit_id, p.pos, p.state = q.kit_id, [float(v) for v in pos], state
+        if not (same_family and p.kit_id.startswith("bolt")):  # a bolt keeps its head and tip; the rest are redrawn
+            p.keypoints = {}
+            p.axis = [0.0, 0.0, 1.0] if state == "flat" else list(q.axis)
+    return scene
+
+
+def standing_or_leaning(p, cam, frac: float = 0.45) -> str | None:
+    """Is this bolt STANDING on its head or LEANING on the block? Decided from its head and tip, not its height.
+
+    The two poses put the body centre at almost the same height (M16 30.0 / 31.6 mm, M24 42.5 / 45.1, M30 59.3 /
+    62.4), so the side-view vote of scene.parts_from_wrist cannot separate them, and for M16 / M24 the table has
+    no standing height at all: every standing M16 / M24 on unseen random tasks came out "leaning" (0 of 133).
+    What differs is the plan: a standing bolt's tip is straight above its head; a leaning bolt's tip is 30 / 44 /
+    56 mm to the side. The tip is at nearly the same height in both poses (60 / 85 / 119 vs 57 / 80 / 114 mm), so
+    cutting the head ray at the head's standing height and the tip ray at the tip's gives that plan distance from
+    the wrist camera alone. Standing when it is under `frac` of the leaning distance. Only for a bolt the scene
+    builder put at an ELEVATED pose (leaning / standing): a lying bolt pointing away from the camera would pass
+    the same test, and the side views already tell lying from raised (the centre is 20-40 mm lower).
+    Held-out, v3: our 47 tasks (1,880 episodes): M30 leaning read right 68.4% -> 100% (36 of 114 had come out
+    "standing"), M30 standing 80.4% -> 95.7%, every lying / leaning M16 / M24 unchanged (0 of 265 leaning bolts
+    turned standing), kit ids unchanged. Unseen random tasks (half the set): standing M16 0% -> 25%, M24 0% -> 53%,
+    M30 97.6% -> 100%: v3 never saw a standing M16 / M24 in training, so their head and tip are often not found.
+    Returns "standing" / "leaning" and updates p (state, pos, axis), or None when it does not apply."""
+    try:
+        from .classical import BOLT_HEAD_H, BOLT_LEN, BOLT_SHAPE
+    except Exception:  # noqa: BLE001
+        return None
+    kit, kp = p.kit_id, p.keypoints or {}
+    if p.state not in ("leaning", "standing") or kit not in BOLT_LEN or "leaning" not in BOLT_SHAPE.get(kit, {}) \
+            or "head" not in kp or "tip" not in kp:
+        return None
+
+    def at(pt, z: float) -> np.ndarray:
+        r = np.asarray(pt, float) - cam.pos
+        return cam.pos + r * ((z - cam.pos[2]) / r[2])
+
+    zh = 0.5 * BOLT_HEAD_H[kit]
+    head, tip = at(kp["head"], zh), at(kp["tip"], zh + BOLT_LEN[kit])
+    lh, lt = BOLT_SHAPE[kit]["leaning"]
+    lean_plan = float(np.sqrt(max(BOLT_LEN[kit] ** 2 - (lt - lh) ** 2, 0.0)))
+    state = "standing" if float(np.hypot(*(head[:2] - tip[:2]))) <= frac * lean_plan else "leaning"
+    if state == p.state:
+        return state
+    if state == "standing":  # the centre's own ray at the standing height (the head is half hidden under the shank)
+        c = at(kp.get("centre", p.pos), 0.5 * (BOLT_HEAD_H[kit] + BOLT_DIMS[kit][0]))
+        p.pos = [float(c[0]), float(c[1]), float(c[2])]
+        p.axis = [0.0, 0.0, -1.0]  # tip -> head: the head is down
+    else:
+        c = at(kp.get("centre", p.pos), PART_CENTRE_Z.get(kit, {}).get("leaning", p.pos[2]))
+        p.pos = [float(c[0]), float(c[1]), float(c[2])]
+        a = at(kp["head"], lh) - at(kp["tip"], lt)
+        n = float(np.linalg.norm(a))
+        if n > 1e-9:
+            p.axis = (a / n).tolist()
+    p.state = state
+    return state
+
+
+def finish(scene, info: dict | None, low_conf: float = 0.5, near_m: float = 0.015, standing: bool | None = None):
+    """Last pass over the scene of the network path.
+
+    1. Mark the parts a planner should LOOK at before acting on them: `part.guess = True` (the engine twin's look
     then searches around it) for a part placed from the side views only (refine's info["side_only"]: the wrist
     camera did not see it, so its position is good to 1-2 cm, not 1 mm) and for a part whose confidence is below
-    `low_conf`. Every other part gets guess = False. Returns the scene."""
+    `low_conf`. Every other part gets guess = False.
+    2. Standing or leaning bolts (standing_or_leaning), when `standing` (default on; RC_NET_STANDING=0 turns it off).
+    Returns the scene."""
+    import os
+
     side_only = [np.asarray(x, float) for x in (info or {}).get("side_only", [])]
+    cam = (info or {}).get("wrist_cam")
+    if standing is None:
+        standing = os.environ.get("RC_NET_STANDING", "1") not in ("0", "off")
     for p in scene.parts:
         xy = np.asarray(p.pos[:2], float)
         p.guess = bool(p.conf < low_conf or any(np.linalg.norm(xy - s[:2]) <= near_m for s in side_only))
+        if standing and cam is not None and p.kit_id.startswith("bolt"):
+            standing_or_leaning(p, cam)
     return scene
 
 
