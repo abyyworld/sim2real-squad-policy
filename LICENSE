@@ -2,6 +2,7 @@ Copyright (c) 2026 Sim2Real Squad. All rights reserved.
 
 No permission is granted to use, copy, modify or distribute this code.
 
-Exception: rc_sdk/, rc_twin_engine/ (except files we added), scripts/selftest.py, scripts/make_example_weights.py
-and scripts/sample_obs/ are the Reality Check organisers' code and data, included as their terms allow; this
-notice does not apply to them.
+Exception: rc_sdk/, tree_*/rc_twin_engine/ (except files we added), scripts/selftest.py,
+scripts/make_example_weights.py, scripts/sample_obs/ and tree_*/scripts/ (selftest.py, make_example_weights.py,
+sample_obs/) are the Reality Check organisers' code and data, included as their terms allow; this notice does not
+apply to them.
