@@ -35,6 +35,9 @@
     },
     "1": {
       "RC_TRANSIT": "0"
+    },
+    "4": {
+      "RC_TRANSIT": "0"
     }
   },
   "fallback": {
