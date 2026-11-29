@@ -1591,6 +1591,10 @@ class EngineTwinPlanner:
             what, self._waiting = (self._waiting[1], False)
             if what is None:
                 self._relook(obs)
+            elif isinstance(what, tuple) and what and (what[0] == 'grip'):
+                if self.expert is not None:
+                    self.expert._meas_grip = float(self.grip_meas)
+                    _log(f'action {self.steps}: measured gripper {self.grip_meas:.3f} (twin {self.twin.gripper_opening():.3f})')
             elif isinstance(what, tuple) and what[0] == 'survey':
                 self._look_survey(obs)
             elif isinstance(what, tuple):
@@ -1601,6 +1605,8 @@ class EngineTwinPlanner:
             for i, phase in self.expert.events[self._seen:]:
                 _log(f'action {self.steps}: expert {phase}')
             self._seen = len(self.expert.events)
+        if self.expert is not None:
+            self.expert._wait_grip_ok = True
         out = []
         while len(out) < n:
             try:

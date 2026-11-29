@@ -19,18 +19,25 @@ SLOW = 0.015
 LIFT = 0.015
 RETREAT = 0.022
 PAD_DEPTH = 0.062
+_RC_LATCH = None
 
 def _rc_real_episode() -> bool:
-    m = os.environ.get('RC_REAL_MODE', 'off').strip().lower()
+    global _RC_LATCH
+    m = os.environ.get('RC_REAL_MODE', 'off')
+    if m in ('', 'off', 'OFF', 'Off'):
+        return False
+    m = m.strip().lower()
     if m in ('', 'off'):
         return False
     if m == 'on':
         return True
-    try:
-        from perception.real_mode import _LATCH
-    except ImportError:
-        return False
-    return any(_LATCH.values())
+    if _RC_LATCH is None:
+        try:
+            from perception.real_mode import _LATCH
+        except ImportError:
+            return False
+        _RC_LATCH = _LATCH
+    return any(_RC_LATCH.values())
 
 def part_width(part) -> float:
     return max(part.across_flats, getattr(part, 'diameter', 0.0), getattr(part, 'outer_diameter', 0.0))
@@ -59,6 +66,9 @@ WASHER_SWEEP = 0.0
 FLANGE_STEP = 0.022
 NUT_GRIP_OPENING = {0.036: ((0.0, 5.0, 6.3, 8.6, 11.1, 12.7, 14.4, 20.8, 25.2, 30.0), (0.288, 0.289, 0.2905, 0.2934, 0.2979, 0.2996, 0.3023, 0.3094, 0.3113, 0.3118)), 0.046: ((0.0, 3.4, 6.5, 8.5, 11.6, 14.7, 20.1, 23.4, 27.0, 30.0), (0.3579, 0.3637, 0.3712, 0.3763, 0.382, 0.3867, 0.3943, 0.3971, 0.3989, 0.3997)), 0.055: ((0.0, 3.2, 5.1, 8.6, 12.9, 15.2, 20.4, 23.0, 27.2, 30.0), (0.4186, 0.4261, 0.4335, 0.4436, 0.4537, 0.4585, 0.4663, 0.469, 0.4718, 0.4732))}
 NUT_ALIGN_DEG = 6.0
+
+def _nut_twin_align() -> bool:
+    return os.environ.get('RC_NUT_TWIN_ALIGN', '0').strip().lower() not in ('', '0', 'off', 'no', 'false')
 
 def nut_offset_deg(across_flats: float, opening: float) -> float | None:
     tab = next((v for k, v in NUT_GRIP_OPENING.items() if abs(k - across_flats) < 0.001), None)
@@ -90,6 +100,29 @@ def _bolt_aim(part) -> np.ndarray:
         if abs(d - dia) < 0.001:
             return np.array([dx, dy, 0.0]) / 1000.0
     return np.zeros(3)
+FLAT_PRESS_TIP = 0.138
+
+def _flat_press_real() -> bool:
+    m = os.environ.get('RC_REAL_MODE', 'off').strip().lower()
+    if m in ('', 'off'):
+        return False
+    if m == 'on':
+        return True
+    try:
+        from perception.real_mode import _LATCH
+    except ImportError:
+        return False
+    return any(_LATCH.values())
+
+def _flat_press_sizes() -> set:
+    if _flat_press_real():
+        return set()
+    v = os.environ.get('RC_FLAT_PRESS', '1').strip().lower()
+    if v in ('', '0', 'off', 'no', 'false'):
+        return set()
+    if v in ('1', 'on', 'yes', 'true'):
+        return {16}
+    return {int(round(float(x))) for x in v.replace(';', ',').split(',') if x.strip()}
 
 @dataclass
 class ExpertParams:
@@ -492,7 +525,12 @@ class Expert:
             return (r_rel, p_rel)
         palm, prot = self.fk(self.env.data.qpos[:6])
         pos, rot = self.scene.part_pose(name)
-        return (prot.T @ rot, prot.T @ (pos - palm))
+        r_rel = prot.T @ rot
+        if getattr(self, '_twin_grip', False) and getattr(self, '_nut_aligned', None) == name and (abs(float(r_rel[2, 2])) > 0.9):
+            th = math.atan2(r_rel[1, 0], r_rel[0, 0])
+            d = (math.pi / 2 - th + math.pi / 6) % (math.pi / 3) - math.pi / 6
+            r_rel = self._rz(d) @ r_rel
+        return (r_rel, prot.T @ (pos - palm))
 
     def fixture_clear(self, q: np.ndarray, margin: float=0.006) -> bool:
         d = self.d
@@ -704,11 +742,20 @@ class Expert:
         yield from self.move_q(q)
         yield from self.gripper(CLOSED)
 
+    def _real_opening(self) -> Iterator:
+        if getattr(self, '_twin_grip', False):
+            self._meas_grip = None
+            yield ('wait', ('grip',))
+            if self._meas_grip is not None:
+                return float(self._meas_grip)
+        return self.gripper_opening()
+
     def _align_nut(self, name: str, width: float) -> Iterator[dict]:
-        if not self.trust_planned_grasp:
+        self._twin_grip = not self.trust_planned_grasp and _nut_twin_align() and getattr(self, '_wait_grip_ok', False) and (not getattr(self, '_dry', False)) and (not _flat_press_real())
+        if not self.trust_planned_grasp and (not self._twin_grip):
             return
         af = self.scene.part_spec(name).across_flats
-        d = nut_offset_deg(af, self.gripper_opening())
+        d = nut_offset_deg(af, (yield from self._real_opening()))
         if d is None:
             return
         if d > NUT_ALIGN_DEG:
@@ -721,7 +768,7 @@ class Expert:
                     continue
                 self.mark(f'nut flats {d:.0f} deg off the pads: regrip {math.degrees(off):+.0f} deg')
                 yield from self._regrip(q, width)
-                tried.append((self.gripper_opening(), off))
+                tried.append(((yield from self._real_opening()), off))
                 d2 = nut_offset_deg(af, tried[-1][0])
                 if d2 is not None and d2 <= NUT_ALIGN_DEG:
                     break
@@ -1028,12 +1075,94 @@ class Expert:
             targets = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)]
             try:
                 yield from self.place_pose(name, pos, targets, release_dz=self._hole_release_dz(goal, pos), open_width=part.across_flats)
+                if not goal.on and int(round(1000 * float(getattr(part, 'diameter', 0.0) or 0.0))) in _flat_press_sizes():
+                    try:
+                        yield from self.flat_press(name, goal)
+                    except RuntimeError as exc:
+                        self.mark(f'flat press skipped: {exc}')
                 return
             except RuntimeError:
                 if attempt:
                     raise
                 yield from self.set_down_flat(name)
                 yield from self.rest(name)
+
+    def flat_press(self, name: str, goal) -> Iterator[dict]:
+        part = self.scene.part_spec(name)
+        pos, quat = self.scene.seated_pose(goal)
+        axis = self._quat_mat(quat)[:, 0]
+        top = np.asarray(pos, float) + axis * (float(part.under_head_x) + float(part.head_height))
+        depth = float(os.environ.get('RC_FLAT_PRESS_MM', '1.5')) / 1000.0
+        hold = int(os.environ.get('RC_FLAT_PRESS_HOLD', '6'))
+        try:
+            uh = float(self.scene.bolt_points(name)['under_head'][2])
+            seated_uh = float((np.asarray(pos, float) + axis * float(part.under_head_x))[2])
+            if abs(uh - seated_uh) > 0.003:
+                self.mark(f'flat press skipped: {name} is {1000 * (uh - seated_uh):+.1f} mm off its seat')
+                return
+        except Exception:
+            pass
+        above = np.array([top[0], top[1], top[2] + FLAT_PRESS_TIP + 0.015])
+        q0 = self.env.target.copy()
+        along = getattr(self, '_clear_along', None)
+        pend = self._deferred() if getattr(self, '_deferred', None) is not None else None
+        q_top = None
+        if pend is not None:
+            q_top = pend[4] if pend[4] is not None else self.ik(pend[1], pend[2], q0)
+        cands = []
+        for a in np.linspace(0.0, math.pi, 12, endpoint=False):
+            rot = _top_down(self._yaw_near(a))
+            for seed in [q0, *self._seeds()[1:]]:
+                q = self.ik(above, rot, seed)
+                if q is not None and self.limits_ok(q) and self.arm_clear(q):
+                    cands.append((rot, q))
+                    break
+        if not cands:
+            raise RuntimeError('no top-down pose over the bore')
+        cost = lambda qa, qb: float(np.max(np.abs(np.asarray(qb) - np.asarray(qa))))
+        plan = None
+        for rot, q in sorted(cands, key=lambda c: cost(q0, c[1])):
+            if self.path_clear(q0, q) and (along is None or along(q0, q, None)) and (q_top is None or self.path_clear(q_top, q)):
+                plan = ('direct', rot, [q])
+                break
+        if plan is None and q_top is not None:
+            for rot, q in sorted(cands, key=lambda c: cost(q_top, c[1])):
+                if self.path_clear(q_top, q):
+                    plan = ('from the climb', rot, [q])
+                    break
+        if plan is None:
+            start = q_top if q_top is not None else q0
+            best = None
+            for rot, q in cands:
+                for dz in (0.04, 0.08, 0.12):
+                    qm = self.ik(above + np.array([0.0, 0.0, dz]), rot, q)
+                    if qm is None or not self.limits_ok(qm) or (not self.path_clear(start, qm)) or (not self.path_clear(qm, q)):
+                        continue
+                    c = cost(start, qm) + cost(qm, q)
+                    if best is None or c < best[0]:
+                        best = (c, rot, [qm, q])
+                    break
+            if best is not None:
+                plan = ('via a pose over the bore', best[1], best[2])
+        self.mark(f"flat press {name}: head top z {top[2]:.4f}, depth {1000 * depth:.1f} mm, hold {hold}, {(plan[0] if plan else 'move()')}")
+        self.held = None
+        self.grip = CLOSED
+        if plan is None:
+            rot = cands[0][0]
+            yield from self.move(above, rot)
+        else:
+            kind, rot, qs = plan
+            if kind == 'direct' and pend is not None:
+                yield from self._merge_into(lambda: self.move_q(qs[0]), None)
+            else:
+                for qq in qs:
+                    yield from self.move_q(qq)
+        yield from self.line(np.array([top[0], top[1], top[2] + FLAT_PRESS_TIP + 0.003]), rot, 0.004)
+        yield from Expert.settle(self, 8)
+        yield from self.line(np.array([top[0], top[1], top[2] + FLAT_PRESS_TIP - depth]), rot, 0.001)
+        for _ in range(hold):
+            yield from self._emit(np.zeros(6), self.grip)
+        yield from self.line(above + np.array([0.0, 0.0, 0.01]), rot, self.p.retreat_speed)
 
     def _hole_release_dz(self, goal, seated_pos: np.ndarray) -> list[float]:
         low = list(self.p.release_hole)

@@ -5,14 +5,13 @@
   "B": "tree_b",
   "EMIN22": "tree_emin22",
   "V3K": "tree_v3k",
-  "CMINAR": "tree_cminar",
-  "DAR": "tree_dar",
-  "CMINART": "tree_cminart"
+  "CMINART": "tree_cminart",
+  "DMINAR63": "tree_dminar63"
  },
- "default": "CMINAR",
+ "default": "CMINART",
  "routes": {
   "bolt_to_tray": "CMINART",
-  "bolt_and_nut_to_fixture": "DAR",
+  "bolt_and_nut_to_fixture": "DMINAR63",
   "4": "A",
   "1": "B",
   "2": "EMIN22",
@@ -25,14 +24,11 @@
   },
   "bolt_and_nut_to_fixture": {
    "RC_REAL_MODE": "auto",
-   "RC_FLAT_PRESS": "0"
-  },
-  "CMINAR": {
-   "RC_REAL_MODE": "auto"
+   "RC_NUT_TWIN_ALIGN": "1"
   }
  },
  "fallback": {
-  "bolt_to_tray": "CMINAR",
+  "bolt_to_tray": "A",
   "bolt_and_nut_to_fixture": "A",
   "4": "B",
   "1": "A",
