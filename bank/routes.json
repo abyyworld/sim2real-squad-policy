@@ -1,50 +1,61 @@
 {
- "entry": "policy.sim2real:Sim2RealPolicy",
- "trees": {
-  "A": "tree_a",
-  "B": "tree_b",
-  "EMIN22": "tree_emin22",
-  "V3K": "tree_v3k",
-  "AAR": "tree_aar",
-  "CMINART66": "tree_cminart66",
-  "DARR": "tree_darr"
- },
- "default": "CMINART66",
- "routes": {
-  "bolt_to_tray": "CMINART66",
-  "bolt_and_nut_to_fixture": "DARR",
-  "4": "V3K",
-  "1": "A",
-  "2": "EMIN22",
-  "3": "V3K"
- },
- "env": {
-  "bolt_to_tray": {
-   "RC_REAL_MODE": "auto",
-   "RC_TRAY_DIRECT2": "1",
-   "RC_FAST_EMPTY": "1",
-   "RC_PRECLOSE15": "1",
-   "RC_RELOOK_FIT": "1"
+  "entry": "policy.sim2real:Sim2RealPolicy",
+  "trees": {
+    "A": "tree_a",
+    "B": "tree_b",
+    "EMIN22": "tree_emin22",
+    "V3K": "tree_v3k",
+    "AAR": "tree_aar",
+    "CMINART66": "tree_cminart66",
+    "DARR": "tree_darr",
+    "V3KT": "tree_v3kt",
+    "EMIN22T": "tree_emin22t"
   },
-  "bolt_and_nut_to_fixture": {
-   "RC_REAL_MODE": "auto",
-   "RC_FLAT_PRESS": "0",
-   "RC_SETTLE_RELOOK": "1"
+  "default": "CMINART66",
+  "routes": {
+    "bolt_to_tray": "CMINART66",
+    "bolt_and_nut_to_fixture": "DARR",
+    "4": "V3KT",
+    "1": "A",
+    "2": "EMIN22T",
+    "3": "V3KT"
   },
-  "AAR": {
-   "RC_REAL_MODE": "auto"
+  "env": {
+    "bolt_to_tray": {
+      "RC_REAL_MODE": "auto",
+      "RC_TRAY_DIRECT2": "1",
+      "RC_FAST_EMPTY": "1",
+      "RC_PRECLOSE15": "1",
+      "RC_RELOOK_FIT": "1"
+    },
+    "bolt_and_nut_to_fixture": {
+      "RC_REAL_MODE": "auto",
+      "RC_FLAT_PRESS": "0",
+      "RC_SETTLE_RELOOK": "1"
+    },
+    "AAR": {
+      "RC_REAL_MODE": "auto"
+    },
+    "1": {
+      "RC_TRANSIT": "0"
+    },
+    "2": {
+      "RC_TRAY_DIRECT2": "1"
+    },
+    "3": {
+      "RC_TRAY_DIRECT2": "1"
+    },
+    "4": {
+      "RC_TRAY_DIRECT2": "1"
+    }
   },
-  "1": {
-   "RC_TRANSIT": "0"
+  "fallback": {
+    "bolt_to_tray": "AAR",
+    "bolt_and_nut_to_fixture": "AAR",
+    "4": "A",
+    "1": "B",
+    "2": "B",
+    "3": "B",
+    "*": "A"
   }
- },
- "fallback": {
-  "bolt_to_tray": "AAR",
-  "bolt_and_nut_to_fixture": "AAR",
-  "4": "A",
-  "1": "B",
-  "2": "B",
-  "3": "B",
-  "*": "A"
- }
 }
