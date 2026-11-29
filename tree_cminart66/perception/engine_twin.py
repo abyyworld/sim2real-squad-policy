@@ -720,10 +720,11 @@ class EngineTwinPlanner:
                 yaw = math.atan2(R[1, 0], R[0, 0]) if abs(nrm[2]) > 0.7 else math.atan2(nrm[1], nrm[0]) + math.pi / 2
             long = part.length + part.head_height if part.shape == 'bolt' and abs(R[2, 0]) <= 0.3 else 0.0
             if xy is not None:
+                fit = self.__dict__.setdefault('_look_long', {}).pop(name, 0.0)
                 for y in (yaw, 0.0, yaw + math.pi / 2, math.pi / 2):
-                    if (yield from self._look_from_above(np.asarray(xy, float)[:2], y, 0.0, strict=True)):
+                    if (yield from self._look_from_above(np.asarray(xy, float)[:2], y, fit, strict=True)):
                         return True
-                return (yield from self._look_from_above(np.asarray(xy, float)[:2], yaw, 0.0))
+                return (yield from self._look_from_above(np.asarray(xy, float)[:2], yaw, fit))
             return (yield from self._look_from_above(pos[:2], yaw, long))
         except Exception as exc:
             _log(f'look at {name} skipped ({exc!r})')
@@ -1313,6 +1314,9 @@ class EngineTwinPlanner:
                         xy = at_height(obs['proprio']['joint_pos'], uv, 0.5 * (part.length + part.head_height))
                     self._recentred[name] = self._recentred.get(name, 0) + 1
                     self._look_xy[name] = xy
+                    if cut and part.shape == 'bolt' and (os.environ.get('RC_RELOOK_FIT', '0') == '1'):
+                        self.__dict__.setdefault('_look_long', {})[name] = part.length + part.head_height + 0.04
+                        _log(f'action {self.steps}: look at {name}: the next look leaves room for the whole bolt (cut by the border)')
                     self._again = name
                     _log(f"action {self.steps}: look at {name}: nothing fits from here ({'; '.join(why[-2:])}); looking again from above the blob {1000 * d:.0f} mm away")
                     return
@@ -1591,10 +1595,6 @@ class EngineTwinPlanner:
             what, self._waiting = (self._waiting[1], False)
             if what is None:
                 self._relook(obs)
-            elif isinstance(what, tuple) and what and (what[0] == 'grip'):
-                if self.expert is not None:
-                    self.expert._meas_grip = float(self.grip_meas)
-                    _log(f'action {self.steps}: measured gripper {self.grip_meas:.3f} (twin {self.twin.gripper_opening():.3f})')
             elif isinstance(what, tuple) and what[0] == 'survey':
                 self._look_survey(obs)
             elif isinstance(what, tuple):
@@ -1605,8 +1605,6 @@ class EngineTwinPlanner:
             for i, phase in self.expert.events[self._seen:]:
                 _log(f'action {self.steps}: expert {phase}')
             self._seen = len(self.expert.events)
-        if self.expert is not None:
-            self.expert._wait_grip_ok = True
         out = []
         while len(out) < n:
             try:
