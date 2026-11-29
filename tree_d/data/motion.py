@@ -1551,7 +1551,7 @@ class HybridExpert:
             ex = _FastExpert(env, scene, trust_planned_grasp, params, motion)
         _announce('hybrid (FastExpert for every goal but a nut; LeanExpert for nuts and surveys)')
         return ex
-MIN_PRESET = {'transit': True, 'transit_carry_via': True, 'transit_lift_merge': False, 'free_ramp': 4, 'transit2': True, 't2_lift': False, 't2_approach': False, 't2_speed': 0.024, 'free_flange': 0.024, 'fast_close': True, 'open_fast': 2}
+MIN_PRESET = {'transit': True, 'transit_carry_via': True, 'transit_lift_merge': False, 'free_ramp': 4, 'transit2': True, 't2_lift': True, 't2_approach': True, 't2_speed': 0.024, 'free_flange': 0.024, 'fast_close': True, 'open_fast': 2}
 
 class MinStepExpert(LeanExpert):
 

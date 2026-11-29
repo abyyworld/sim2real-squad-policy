@@ -2,16 +2,17 @@
  "entry": "policy.sim2real:Sim2RealPolicy",
  "trees": {
   "A": "tree_a",
-  "C": "tree_c",
-  "D": "tree_d"
+  "B": "tree_b",
+  "D": "tree_d",
+  "K": "tree_k"
  },
  "default": "A",
  "routes": {
-  "bolt_to_tray": "C",
+  "bolt_to_tray": "A",
   "bolt_and_nut_to_fixture": "D",
   "4": "A",
-  "1": "D",
-  "2": "C",
-  "3": "C"
+  "1": "K",
+  "2": "B",
+  "3": "B"
  }
 }
