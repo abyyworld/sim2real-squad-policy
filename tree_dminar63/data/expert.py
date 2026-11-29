@@ -19,18 +19,25 @@ SLOW = 0.015
 LIFT = 0.015
 RETREAT = 0.022
 PAD_DEPTH = 0.062
+_RC_LATCH = None
 
 def _rc_real_episode() -> bool:
-    m = os.environ.get('RC_REAL_MODE', 'off').strip().lower()
+    global _RC_LATCH
+    m = os.environ.get('RC_REAL_MODE', 'off')
+    if m in ('', 'off', 'OFF', 'Off'):
+        return False
+    m = m.strip().lower()
     if m in ('', 'off'):
         return False
     if m == 'on':
         return True
-    try:
-        from perception.real_mode import _LATCH
-    except ImportError:
-        return False
-    return any(_LATCH.values())
+    if _RC_LATCH is None:
+        try:
+            from perception.real_mode import _LATCH
+        except ImportError:
+            return False
+        _RC_LATCH = _LATCH
+    return any(_RC_LATCH.values())
 
 def part_width(part) -> float:
     return max(part.across_flats, getattr(part, 'diameter', 0.0), getattr(part, 'outer_diameter', 0.0))
@@ -59,6 +66,9 @@ WASHER_SWEEP = 0.0
 FLANGE_STEP = 0.022
 NUT_GRIP_OPENING = {0.036: ((0.0, 5.0, 6.3, 8.6, 11.1, 12.7, 14.4, 20.8, 25.2, 30.0), (0.288, 0.289, 0.2905, 0.2934, 0.2979, 0.2996, 0.3023, 0.3094, 0.3113, 0.3118)), 0.046: ((0.0, 3.4, 6.5, 8.5, 11.6, 14.7, 20.1, 23.4, 27.0, 30.0), (0.3579, 0.3637, 0.3712, 0.3763, 0.382, 0.3867, 0.3943, 0.3971, 0.3989, 0.3997)), 0.055: ((0.0, 3.2, 5.1, 8.6, 12.9, 15.2, 20.4, 23.0, 27.2, 30.0), (0.4186, 0.4261, 0.4335, 0.4436, 0.4537, 0.4585, 0.4663, 0.469, 0.4718, 0.4732))}
 NUT_ALIGN_DEG = 6.0
+
+def _nut_twin_align() -> bool:
+    return os.environ.get('RC_NUT_TWIN_ALIGN', '0').strip().lower() not in ('', '0', 'off', 'no', 'false')
 
 def nut_offset_deg(across_flats: float, opening: float) -> float | None:
     tab = next((v for k, v in NUT_GRIP_OPENING.items() if abs(k - across_flats) < 0.001), None)
@@ -515,7 +525,12 @@ class Expert:
             return (r_rel, p_rel)
         palm, prot = self.fk(self.env.data.qpos[:6])
         pos, rot = self.scene.part_pose(name)
-        return (prot.T @ rot, prot.T @ (pos - palm))
+        r_rel = prot.T @ rot
+        if getattr(self, '_twin_grip', False) and getattr(self, '_nut_aligned', None) == name and (abs(float(r_rel[2, 2])) > 0.9):
+            th = math.atan2(r_rel[1, 0], r_rel[0, 0])
+            d = (math.pi / 2 - th + math.pi / 6) % (math.pi / 3) - math.pi / 6
+            r_rel = self._rz(d) @ r_rel
+        return (r_rel, prot.T @ (pos - palm))
 
     def fixture_clear(self, q: np.ndarray, margin: float=0.006) -> bool:
         d = self.d
@@ -727,11 +742,20 @@ class Expert:
         yield from self.move_q(q)
         yield from self.gripper(CLOSED)
 
+    def _real_opening(self) -> Iterator:
+        if getattr(self, '_twin_grip', False):
+            self._meas_grip = None
+            yield ('wait', ('grip',))
+            if self._meas_grip is not None:
+                return float(self._meas_grip)
+        return self.gripper_opening()
+
     def _align_nut(self, name: str, width: float) -> Iterator[dict]:
-        if not self.trust_planned_grasp:
+        self._twin_grip = not self.trust_planned_grasp and _nut_twin_align() and getattr(self, '_wait_grip_ok', False) and (not getattr(self, '_dry', False)) and (not _flat_press_real())
+        if not self.trust_planned_grasp and (not self._twin_grip):
             return
         af = self.scene.part_spec(name).across_flats
-        d = nut_offset_deg(af, self.gripper_opening())
+        d = nut_offset_deg(af, (yield from self._real_opening()))
         if d is None:
             return
         if d > NUT_ALIGN_DEG:
@@ -744,7 +768,7 @@ class Expert:
                     continue
                 self.mark(f'nut flats {d:.0f} deg off the pads: regrip {math.degrees(off):+.0f} deg')
                 yield from self._regrip(q, width)
-                tried.append((self.gripper_opening(), off))
+                tried.append(((yield from self._real_opening()), off))
                 d2 = nut_offset_deg(af, tried[-1][0])
                 if d2 is not None and d2 <= NUT_ALIGN_DEG:
                     break
