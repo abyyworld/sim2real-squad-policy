@@ -1362,11 +1362,6 @@ class EngineTwinPlanner:
             if m.get('head_from'):
                 turn += f" ({m['head_from']})"
             _log(f"action {self.steps}: look at {name}: {m['state']}, moved {m['shift_mm']} mm in the twin{turn} (blob {m['blob_mm']} mm) in {time.monotonic() - t0:.2f} s")
-            if os.environ.get('RC_SETTLE_RELOOK', '').strip().lower() in ('1', 'on', 'yes', 'true') and not (os.environ.get('RC_REAL_MODE', 'off').strip().lower() == 'on' or (os.environ.get('RC_REAL_MODE', 'off').strip().lower() == 'auto' and any(getattr(__import__('perception.real_mode', fromlist=['_LATCH']), '_LATCH', {}).values()))) and part.shape == 'bolt' and (name in self._laid_down) and (m['state'] == 'lying') and (float(m.get('shift_mm') or 0.0) > float(os.environ.get('RC_SETTLE_RELOOK_MM', '12'))) and (name not in self.__dict__.setdefault('_settle_relooked', set())) and (self._again != name):
-                self._settle_relooked.add(name)
-                self._look_xy[name] = [float(new_pos[0]), float(new_pos[1])]
-                self._again = name
-                _log(f"action {self.steps}: look at {name}: laid down and {m['shift_mm']} mm off the twin: looking again from above it (RC_SETTLE_RELOOK)")
         except Exception as exc:
             _log(f'action {self.steps}: look at {name} failed ({exc!r}); kept the estimate')
 
