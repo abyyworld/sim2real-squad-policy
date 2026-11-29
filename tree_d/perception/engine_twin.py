@@ -2,6 +2,7 @@ from __future__ import annotations
 import math
 import re
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -387,6 +388,7 @@ class EngineTwinPlanner:
         self.instruction = str(obs.get('instruction') or '')
         self.fixture = est.fixture
         self.targets = [dict(t) for t in est.targets]
+        self._reread = getattr(est, 'reread_goals', None)
         if not any(((t.get('src') or t.get('source')) == 'text' for t in self.targets)) and os.environ.get('RC_TEXT_GOALS', '1') != '0':
             try:
                 text = text_targets(est.parts, self.instruction, self.targets)
@@ -635,6 +637,10 @@ class EngineTwinPlanner:
                 if abs(float(env.part_pose(goal.part)[1][2, 2])) > 0.7:
                     return
                 yield from self.expert.lay_nut_flat(goal.part)
+                if getattr(self.expert, '_held_on_edge', None) == goal.part:
+                    self._measured.add(goal.part)
+                    _log(f'action {self.steps}: lay-flat of {goal.part} unreachable: placing it from the on-edge grip')
+                    return
                 yield from self.expert.rest(goal.part)
                 self._laid_down.add(goal.part)
                 self._measured.discard(goal.part)
@@ -729,6 +735,17 @@ class EngineTwinPlanner:
         ex, env = (self.expert, self.twin.env)
         xy = np.asarray(xy, float)[:2]
         rot = E._top_down(ex._yaw_near(yaw))
+        if os.environ.get('RC_YAW_JOINT', '1') == '1':
+            best = None
+            for cand in (rot, E._top_down(ex._yaw_near(yaw) + math.pi)):
+                z = ex.reachable_z(xy, cand)
+                q = None if z is None else next((qq for qq in (ex.ik(np.array([xy[0], xy[1], z]), cand, sd) for sd in ex._seeds()) if qq is not None), None)
+                if q is not None:
+                    c = float(np.max(np.abs(np.asarray(q)[:6] - np.asarray(env.target)[:6])))
+                    if best is None or c < best[0] - 1e-06:
+                        best = (c, cand)
+            if best is not None:
+                rot = best[1]
         q1 = None
         for back in (0.0,) if strict else (0.0, 0.01, 0.02, 0.03, 0.04, 0.05):
             r = float(np.linalg.norm(xy))
@@ -787,7 +804,7 @@ class EngineTwinPlanner:
             tw, env = (self.twin, self.twin.env)
             part = env.task.part(name).part
             seat = env.seats[seat_id]
-            dims = dict(shape=part.shape, across_flats=part.across_flats, thickness=part.thickness, length=part.length, head_height=part.head_height, outer_diameter=getattr(part, 'outer_diameter', 0.0))
+            dims = dict(shape=part.shape, across_flats=part.across_flats, thickness=part.thickness, length=part.length, head_height=part.head_height, outer_diameter=getattr(part, 'outer_diameter', 0.0), diameter=getattr(part, 'diameter', 0.0))
             why: list = []
             base = seat.floor_z if seat.kind == 'hex_pocket' else seat.top_z
             m = measure_part(decode_image(obs['images']['wrist']), obs['proprio']['joint_pos'], tw.kit_of[name], dims, seat.xy, 'flat', why=why, max_shift=0.03, z_base=float(base))
@@ -1109,7 +1126,7 @@ class EngineTwinPlanner:
             if not new and (not fixed):
                 _log(f'action {self.steps}: survey: nothing new on the table' + (' (a needed part is not where the side views put it)' if self._survey_lost else ''))
                 return
-            targets = [t for t in self._retarget(est.parts) if t.get('part_index') not in done and (not (t.get('seat') in self.seats_done and (not t.get('on'))))]
+            targets = [t for t in self._retarget(est.parts, views=True) if t.get('part_index') not in done and (not (t.get('seat') in self.seats_done and (not t.get('on'))))]
             if os.environ.get('RC_SURVEY_KEEP', '1') == '1':
                 targets = self._survey_keep(targets, new, est.parts)
             _log(f"action {self.steps}: survey: new {[(m['kit_id'], m['state']) for m in new]}" + (f', corrected {fixed}' if fixed else '') + f"; goals now {[(t['kit_id'], t.get('seat') or 'on ' + str(t.get('on'))) for t in targets]}")
@@ -1235,7 +1252,7 @@ class EngineTwinPlanner:
                 state = 'lying' if abs(R[2, 0]) <= 0.3 else 'standing'
             else:
                 state = 'flat' if flat else 'on_edge'
-            dims = dict(shape=part.shape, across_flats=part.across_flats, thickness=part.thickness, length=part.length, head_height=part.head_height, outer_diameter=getattr(part, 'outer_diameter', 0.0))
+            dims = dict(shape=part.shape, across_flats=part.across_flats, thickness=part.thickness, length=part.length, head_height=part.head_height, outer_diameter=getattr(part, 'outer_diameter', 0.0), diameter=getattr(part, 'diameter', 0.0))
             why: list = []
             kits = {k: dict(shape=v.shape, across_flats=v.across_flats, thickness=v.thickness, length=v.length, head_height=v.head_height, outer_diameter=getattr(v, 'outer_diameter', 0.0)) for k, v in tw.tt.KIT.items()}
             wide = self.replans > 0 or name in self._laid_down or getattr(tw.est_parts.get(name), 'guess', False)
@@ -1253,11 +1270,14 @@ class EngineTwinPlanner:
             n_axis = np.asarray((net or {}).get('axis') or [0.0, 0.0, 0.0], float)
             n_conf = float((net or {}).get('conf') or 0.0)
             est_p = tw.est_parts.get(name)
+            if m is not None and os.environ.get('RC_SIZE_LOCK', '1') == '1':
+                m = self._size_lock_look(name, m, kits, why)
             if m is not None and m.get('kit_id') and (m['kit_id'] != tw.kit_of[name]) and self._network_detector():
                 other = m['kit_id'].split('_')[0] != tw.kit_of[name].split('_')[0]
                 sure = est_p is not None and (not getattr(est_p, 'guess', False)) and (float(getattr(est_p, 'conf', 0.0)) >= 0.93) and self._home_sees(np.asarray(est_p.pos, float)[:2])
-                if other or sure:
-                    why.append(f"blob says {m['kit_id']}, kept {tw.kit_of[name]} ({('family' if other else 'network sure')})")
+                edge = part.shape == 'nut' and m.get('state') == 'on_edge'
+                if other or sure or edge:
+                    why.append(f"blob says {m['kit_id']}, kept {tw.kit_of[name]} ({('family' if other else 'network sure' if sure else 'nut on edge')})")
                     m.pop('kit_id', None)
             if nut_turn and m is not None and (net is not None) and (n_conf >= 0.9) and (net.get('state') in ('flat', 'on_edge')) and (net.get('state_from') == 'faces') and (net['state'] != m['state']) and (np.linalg.norm(np.asarray(net['pos'][:2]) - np.asarray(m['pos'][:2])) < 0.03):
                 m = {'pos': [float(v) for v in net['pos']], 'axis': [float(v) for v in (n_axis if np.linalg.norm(n_axis) > 0.5 else R[:, 2])], 'state': net['state'], 'blob_mm': m.get('blob_mm', [0.0, 0.0]), 'shift_mm': round(1000 * float(np.linalg.norm(np.asarray(net['pos'][:2]) - pos[:2])), 1), 'head_from': 'network state'}
@@ -1300,7 +1320,10 @@ class EngineTwinPlanner:
                 axis = n_axis if np.linalg.norm(n_axis) > 0.5 else np.asarray(R[:, 0] if part.shape == 'bolt' else [0, 0, 1.0])
                 m = {'pos': [float(v) for v in net['pos']], 'axis': [float(v) for v in axis], 'state': net['state'], 'blob_mm': [0.0, 0.0], 'shift_mm': round(1000 * float(np.linalg.norm(np.asarray(net['pos'][:2]) - pos[:2])), 1), 'head_from': 'network look'}
             if m is not None and m.get('kit_id') and (m['kit_id'] != tw.kit_of[name]):
+                idx = [tp.name for tp in tw.task.parts].index(name)
                 if self._resize_part(name, m, obs):
+                    if os.environ.get('RC_SIZE_LOCK', '1') == '1' and idx < len(self.twin.task.parts):
+                        self.__dict__.setdefault('_size_locks', {})[self.twin.task.parts[idx].name] = m['kit_id']
                     self._absent = True
                     return
                 m = None
@@ -1342,9 +1365,9 @@ class EngineTwinPlanner:
         except Exception as exc:
             _log(f'action {self.steps}: look at {name} failed ({exc!r}); kept the estimate')
 
-    def _retarget(self, parts: list) -> list[dict]:
+    def _retarget(self, parts: list, views: bool=False) -> list[dict]:
         import re
-        targets = self._text_targets(parts)
+        targets = self._text_targets(parts, views)
         text = self.instruction.lower()
         out = []
         for t in targets:
@@ -1356,13 +1379,59 @@ class EngineTwinPlanner:
             out.append(t)
         return out
 
-    def _text_targets(self, parts: list) -> list[dict]:
+    def _text_targets(self, parts: list, views: bool=False) -> list[dict]:
+        text = None
         for mod in ('policy.sources', 'submission.policy.sources'):
             try:
-                return __import__(mod, fromlist=['text_targets']).text_targets(parts, self.instruction)
+                text = __import__(mod, fromlist=['text_targets']).text_targets(parts, self.instruction)
+                break
             except ImportError:
                 continue
-        return text_targets(parts, self.instruction)
+        if text is None:
+            text = text_targets(parts, self.instruction)
+        reread = getattr(self, '_reread', None)
+        if views and text and (reread is not None) and (os.environ.get('RC_SURVEY_VIEWS', '1') == '1'):
+            try:
+                import copy
+                trial = [copy.copy(p) for p in parts]
+                out = reread(trial)
+                if len(out) <= len(text):
+                    for p, q in zip(parts, trial):
+                        p.kit_id = q.kit_id
+                    return out
+                _log(f"action {self.steps}: survey: the goal views would add goals to the text's {[(t['kit_id'], t.get('seat') or t.get('on')) for t in text]}; text only")
+            except Exception as exc:
+                _log(f'action {self.steps}: survey goal re-read with the goal views failed ({exc!r}); text only')
+        return text
+    SIZE_LOCK_ERR = float(os.environ.get('RC_SIZE_LOCK_ERR', '0.04'))
+
+    def _size_lock_look(self, name: str, m: dict, kits: dict, why: list) -> dict | None:
+        from perception.wrist_look import _size_error
+        tw = self.twin
+        locks = self.__dict__.setdefault('_size_locks', {})
+        cur, new = (tw.kit_of[name], m.get('kit_id'))
+        try:
+            err = float(_size_error(m, kits[new or cur]))
+        except Exception:
+            return m
+        if not new or new == cur:
+            if err < self.SIZE_LOCK_ERR and name not in locks:
+                locks[name] = cur
+                _log(f'action {self.steps}: look at {name}: size locked at {cur} ({100 * err:.1f} % off)')
+            return m
+        size = lambda k: k.split('_m')[-1].split('x')[0]
+        named = set(re.findall('\\bm\\s?(\\d{2})\\b', (self.instruction or '').lower()))
+        if name in locks:
+            if size(new) in named and size(locks[name]) not in named:
+                _log(f'action {self.steps}: look at {name}: locked at {locks[name]}, the instruction names {new}: resized')
+                locks.pop(name)
+                return m
+            why.append(f"blob {m.get('blob_mm')} mm says {new} ({100 * err:.1f} % off), size locked at {locks[name]}")
+            return None
+        if err >= self.SIZE_LOCK_ERR:
+            why.append(f"blob {m.get('blob_mm')} mm says {new} ({100 * err:.1f} % off): not a confident size, kept {cur}")
+            return None
+        return m
 
     def _resize_part(self, name: str, m: dict, obs: dict) -> bool:
         tw = self.twin
