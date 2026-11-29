@@ -1,28 +1,32 @@
 {
  "entry": "policy.sim2real:Sim2RealPolicy",
  "trees": {
+  "V3K": "tree_v3k",
   "A": "tree_a",
-  "AR": "tree_ar",
-  "B": "tree_b"
+  "CMINAR": "tree_cminar",
+  "DMINAR": "tree_dminar"
  },
- "default": "AR",
+ "default": "CMINAR",
  "routes": {
-  "bolt_to_tray": "AR",
-  "bolt_and_nut_to_fixture": "AR",
-  "4": "A",
-  "1": "B",
-  "2": "B",
-  "3": "B"
+  "bolt_to_tray": "CMINAR",
+  "bolt_and_nut_to_fixture": "DMINAR",
+  "4": "CMINAR",
+  "1": "V3K",
+  "2": "V3K",
+  "3": "V3K"
  },
  "env": {
-  "AR": {
+  "bolt_to_tray": {
+   "RC_REAL_MODE": "auto"
+  },
+  "bolt_and_nut_to_fixture": {
    "RC_REAL_MODE": "auto"
   }
  },
  "fallback": {
   "bolt_to_tray": "A",
   "bolt_and_nut_to_fixture": "A",
-  "4": "B",
+  "4": "A",
   "1": "A",
   "2": "A",
   "3": "A"
