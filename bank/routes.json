@@ -8,17 +8,16 @@
     "AAR": "tree_aar",
     "CMINART66": "tree_cminart66",
     "DARR": "tree_darr",
-    "V3KT": "tree_v3kt",
     "EMIN22T": "tree_emin22t"
   },
   "default": "CMINART66",
   "routes": {
     "bolt_to_tray": "CMINART66",
     "bolt_and_nut_to_fixture": "DARR",
-    "4": "V3KT",
+    "4": "V3K",
     "1": "A",
     "2": "EMIN22T",
-    "3": "V3KT"
+    "3": "V3K"
   },
   "env": {
     "bolt_to_tray": {
@@ -40,12 +39,6 @@
       "RC_TRANSIT": "0"
     },
     "2": {
-      "RC_TRAY_DIRECT2": "1"
-    },
-    "3": {
-      "RC_TRAY_DIRECT2": "1"
-    },
-    "4": {
       "RC_TRAY_DIRECT2": "1"
     }
   },

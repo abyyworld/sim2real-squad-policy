@@ -1,7 +1,0 @@
-Vendored, unmodified except where a file says so, from the organisers' reference policy
-https://github.com/w3joe/rc-qwen-visionik-policy at commit 36fbff1 (package vlm_local, renamed w3ref here).
-
-Copyright 2026 w3joe. Licensed under the Apache License, Version 2.0 (see LICENSE in this folder).
-
-The model it loads is Qwen3-VL-8B-Instruct (Qwen Team, Alibaba Cloud; Apache License 2.0), redistributed
-unmodified in our Hugging Face weights repo under qwen3_vl_8b/ with its LICENSE file.
