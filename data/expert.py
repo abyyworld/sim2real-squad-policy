@@ -68,6 +68,16 @@ def _ramp(distance: float, speed: float, ramp: int=4) -> list[float]:
 
 def _wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
+BOLT_AIM_MM = {0.016: (0.215, 0.795)}
+
+def _bolt_aim(part) -> np.ndarray:
+    if os.environ.get('RC_BOLT_AIM', '1').strip().lower() in ('0', 'off', 'no') or os.environ.get('RC_REAL_MODE', 'off').strip().lower() not in ('', 'off'):
+        return np.zeros(3)
+    d = float(getattr(part, 'diameter', 0.0) or 0.0)
+    for dia, (dx, dy) in BOLT_AIM_MM.items():
+        if abs(d - dia) < 0.001:
+            return np.array([dx, dy, 0.0]) / 1000.0
+    return np.zeros(3)
 
 @dataclass
 class ExpertParams:
@@ -969,6 +979,7 @@ class Expert:
             axis = pts['axis']
             yield from self.pick_at(head, math.atan2(axis[1], axis[0]) + math.pi / 2, part.across_flats * 1.2, name=name, raise_=0.0)
             pos, quat = self.scene.seated_pose(goal)
+            pos = np.asarray(pos, float) + _bolt_aim(part)
             base = self._quat_mat(quat)
             targets = [self._rz(a) @ base for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)]
             try:
