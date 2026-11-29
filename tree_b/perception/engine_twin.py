@@ -332,64 +332,6 @@ class _Feed:
             self.finished = True
             raise StopIteration
         return self.goals[self.index]
-_VERIFY_CLASS: list = []
-
-def _verify_class():
-    if _VERIFY_CLASS:
-        return _VERIFY_CLASS[0]
-    name = os.environ.get('RC_TWIN_VERIFY', 'MinStepExpert').strip()
-    cls = None
-    if name and name.lower() not in ('0', 'off', 'no'):
-        try:
-            import data.motion as _M
-            cls = getattr(_M, name)
-        except Exception as exc:
-            _log(f"RC_TWIN_VERIFY={name}: no such class in data/motion.py ({exc!r}); today's expert only")
-    _VERIFY_CLASS.append(cls)
-    return cls
-_SHARED_ATTRS = ('model', 'renderer', '_renderer', 'viewer', '_sized_renderers', '_free_cam', 'audience_images', '_scenes', '_backdrops', '_sky', '_goal_data', '_camera_base')
-
-def _shareable(k: str, v) -> bool:
-    import functools
-    import types
-    return k in _SHARED_ATTRS or isinstance(v, (types.FunctionType, types.MethodType, types.BuiltinFunctionType, types.BuiltinMethodType, functools.partial, types.ModuleType, type))
-
-def _clone_for_dry_run(obj, memo: dict):
-    import copy
-    memo = dict(memo)
-    attrs = vars(obj) if hasattr(obj, '__dict__') else {}
-    for k in _SHARED_ATTRS:
-        v = attrs.get(k)
-        if v is not None:
-            memo.setdefault(id(v), v)
-    try:
-        return copy.deepcopy(obj, dict(memo))
-    except Exception as exc:
-        if not getattr(_clone_for_dry_run, '_said', False):
-            _clone_for_dry_run._said = True
-            _log(f'twin check: deep copy of {type(obj).__name__} failed ({exc!r}); copying attribute by attribute')
-    out = copy.copy(obj)
-    one = dict(memo)
-    one[id(obj)] = out
-    d = attrs.get('data')
-    if d is not None and hasattr(d, 'qpos'):
-        import mujoco
-        nd = mujoco.MjData(obj.model)
-        mujoco.mj_copyData(nd, obj.model, d)
-        one[id(d)] = nd
-    for k, v in list(attrs.items()):
-        if id(v) in memo:
-            continue
-        try:
-            setattr(out, k, copy.deepcopy(v, one))
-        except Exception as exc:
-            if _shareable(k, v):
-                continue
-            if not getattr(_clone_for_dry_run, '_said_attr', False):
-                _clone_for_dry_run._said_attr = True
-                _log(f'twin check: attribute {k} ({type(v).__name__}) of {type(obj).__name__} does not copy ({exc!r}); checks refused (fail closed)')
-            raise RuntimeError(f'attribute {k} ({type(v).__name__}) does not copy') from None
-    return out
 
 class _FedScene:
 
@@ -586,19 +528,6 @@ class EngineTwinPlanner:
                         self.todo.pop(0)
                         continue
                     gen = self.expert.actions()
-                    fast = _verify_class()
-                    if fast is not None:
-                        ok, why, n_dry = self._verify_goal(goal, fast)
-                        _log(f"action {self.steps}: twin check of the fast {goal.part} -> {goal.seat or goal.on}: {('taken' if ok else 'refused, today expert')} ({why}; {n_dry} steps)")
-                        if ok:
-                            try:
-                                feed2 = _Feed([goal])
-                                ex2 = fast(self.twin.env, scene=_FedScene(self.twin.env, feed2))
-                                gen2 = ex2.actions()
-                            except Exception as exc:
-                                _log(f'action {self.steps}: fast expert not built ({exc!r}); today expert')
-                            else:
-                                feed, self.expert, gen = (feed2, ex2, gen2)
                     spot = (self.twin.kit_of.get(goal.part), np.asarray(self.twin.env.part_pose(goal.part)[0][:2], float).copy())
                     sent = 0
                     try:
@@ -665,13 +594,11 @@ class EngineTwinPlanner:
             self._diverged = 0
             if self._blocked:
                 d = self.q_meas - self.q_cmd
-                safe_rec = os.environ.get('RC_SAFE_RECOVER', '1') not in ('0', 'off', 'no')
-                n = max(1, int(math.ceil(float(np.max(np.abs(d))) / (0.01 if safe_rec else 0.03))))
+                n = max(1, int(math.ceil(float(np.max(np.abs(d))) / 0.03)))
                 for _ in range(n):
                     yield {'values': [float(v) for v in d / n], 'gripper': self.expert.grip}
                 self._blocked = 0
                 self.max_sync_err = 0.0
-                self._slow_rise = safe_rec
             try:
                 yield from self._go_home()
             except Exception as exc:
@@ -682,169 +609,6 @@ class EngineTwinPlanner:
                 break
         while True:
             yield from self._hold(1)
-    VERIFY_FIXTURE_N = float(os.environ.get('RC_TWIN_VERIFY_FIXTURE_N', '120'))
-
-    def _robot_fixture_force(self, env) -> float:
-        import mujoco
-        m, d = (env.model, env.data)
-        ids = getattr(self, '_rf_ids', None)
-        if ids is None:
-            robot, fixture = (set(), set())
-            for b in range(m.nbody):
-                name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or ''
-                if name == 'fixture':
-                    fixture.add(b)
-                elif name and name != 'world' and (not name.startswith('part_')):
-                    robot.add(b)
-            ids = self._rf_ids = (robot, fixture)
-        robot, fixture = ids
-        f6, best = (np.zeros(6), 0.0)
-        for i in range(d.ncon):
-            c = d.contact[i]
-            b1, b2 = (int(m.geom_bodyid[c.geom1]), int(m.geom_bodyid[c.geom2]))
-            if b1 in robot and b2 in fixture or (b2 in robot and b1 in fixture):
-                mujoco.mj_contactForce(m, d, i, f6)
-                best = max(best, abs(float(f6[0])))
-        return best
-    VERIFY_BUDGET_S = float(os.environ.get('RC_TWIN_VERIFY_BUDGET_S', '2.5'))
-    VERIFY_MAX_STEPS = int(os.environ.get('RC_TWIN_VERIFY_MAX_STEPS', '1500'))
-    VERIFY_EPISODE_S = float(os.environ.get('RC_TWIN_VERIFY_EPISODE_S', '8.0'))
-    _SNAP_ATTRS = ('protective_stop', 'hold', '_first_met', 'last_eval', '_lean_pending', 'safety_peaks')
-
-    def _verify_goal(self, goal, cls) -> tuple[bool, str, int]:
-        key = (goal.part, goal.seat, goal.on)
-        seen = self.__dict__.setdefault('_dry_seen', {})
-        if key in seen:
-            return (False, f"checked before ({seen[key]}): a repeat goes to today's expert", 0)
-        if self.replans > 0:
-            return (False, "after a replan: today's expert", 0)
-        spent = float(self.__dict__.get('_dry_s', 0.0))
-        if spent > self.VERIFY_EPISODE_S:
-            return (False, f"the episode's checks took {spent:.1f} s already", 0)
-        t0 = time.monotonic()
-        ok, why, n = self._dry_run(goal, cls)
-        self._dry_s = spent + time.monotonic() - t0
-        seen[key] = 'taken' if ok else 'refused'
-        return (ok, why, n)
-
-    def _dry_run(self, goal, cls) -> tuple[bool, str, int]:
-        import copy as _copy
-        env = self.twin.env
-        d = env.data
-        snap = (d.qpos.copy(), d.qvel.copy(), d.ctrl.copy(), d.act.copy(), d.mocap_pos.copy(), d.mocap_quat.copy(), float(d.time), np.array(env.target, float).copy(), np.array(env.q_cmd, float).copy(), int(env.step_count), np.array(self.q_cmd, float).copy())
-        attrs = vars(env)
-        orig = {k: attrs[k] for k in self._SNAP_ATTRS if k in attrs}
-        kept = {}
-        for k, v in orig.items():
-            try:
-                kept[k] = _copy.deepcopy(v)
-            except Exception:
-                kept[k] = v
-        t0 = time.monotonic()
-        try:
-            res = self._dry_run_inner(goal, cls, t0)
-        except Exception as exc:
-            res = (False, f'check failed ({exc!r})'[:120], 0)
-        try:
-            moved = []
-            for k, v in orig.items():
-                now = attrs.get(k)
-                if now is not v:
-                    moved.append(k)
-                elif isinstance(v, (list, dict, int, float, str, type(None))):
-                    try:
-                        if now != kept[k]:
-                            moved.append(k)
-                    except Exception:
-                        moved.append(k)
-            changed = moved or not (np.array_equal(d.qpos, snap[0]) and np.array_equal(d.qvel, snap[1]) and np.array_equal(np.array(env.target, float), snap[7]) and (int(env.step_count) == snap[9]) and np.array_equal(np.array(self.q_cmd, float), snap[10]))
-            if changed:
-                d.qpos[:], d.qvel[:], d.ctrl[:], d.act[:] = (snap[0], snap[1], snap[2], snap[3])
-                d.mocap_pos[:], d.mocap_quat[:] = (snap[4], snap[5])
-                d.time = snap[6]
-                env.target, env.q_cmd, env.step_count = (snap[7].copy(), snap[8].copy(), snap[9])
-                self.q_cmd = snap[10].copy()
-                for k in moved:
-                    setattr(env, k, kept[k])
-                self.twin.mj.mj_forward(env.model, d)
-                if hasattr(env, '_refresh_scene_kinematics'):
-                    env._refresh_scene_kinematics()
-                _log(f"action {self.steps}: twin check had changed the live twin{(' (' + ', '.join(moved) + ')' if moved else '')}: restored")
-            off = float(np.max(np.abs(np.asarray(d.qpos[:6], float) - np.asarray(self.q_meas, float)[:6]))) if getattr(self, 'q_meas', None) is not None else 0.0
-            if off > 0.01:
-                _log(f'action {self.steps}: after the twin check, twin vs measured joints {off:.3f} rad')
-        except Exception as exc:
-            _VERIFY_CLASS[:] = [None]
-            _log(f'action {self.steps}: twin check restore failed ({exc!r}); twin checks off for this process')
-            return (False, 'restore failed', res[2])
-        return res
-
-    def _dry_run_inner(self, goal, cls, t0: float) -> tuple[bool, str, int]:
-        from rc_twin_engine.schema import JointDelta
-        env = self.twin.env
-        memo = {id(env.model): env.model}
-        for k in ('renderer', '_renderer', 'viewer'):
-            if getattr(env, k, None) is not None:
-                memo[id(getattr(env, k))] = getattr(env, k)
-        try:
-            clone = _clone_for_dry_run(env, memo)
-            guard = _clone_for_dry_run(self.guard, {})
-        except Exception as exc:
-            return (False, f'no copy of the twin ({exc!r})'[:120], 0)
-        if getattr(clone, 'protective_stop', None) is not None:
-            _log(f'action {self.steps}: the live twin has a latched stop {clone.protective_stop}; cleared in the copy')
-            clone.protective_stop = None
-        if isinstance(getattr(clone, 'safety_peaks', None), dict):
-            clone.safety_peaks = {k: 0.0 for k in clone.safety_peaks}
-        if hasattr(clone, 'hold'):
-            clone.hold = 0
-        budget = self.VERIFY_BUDGET_S
-        over = f'over the {budget:.1f} s check budget'
-        q_cmd = np.asarray(self.q_cmd, float).copy()
-        feed = _Feed([goal])
-        n, grip = (0, 1.0)
-        try:
-            ex = cls(clone, scene=_FedScene(clone, feed))
-            for a in ex.actions():
-                if time.monotonic() - t0 > budget:
-                    return (False, over, n)
-                if isinstance(a, tuple):
-                    continue
-                if feed.finished and (not np.any(np.asarray(a['values'], float))):
-                    break
-                want = np.asarray(a['values'], float)
-                grip = max(0.0, min(1.0, float(a['gripper'])))
-                for _ in range(50):
-                    clipped = np.clip(want, -MAX_DELTA, MAX_DELTA)
-                    safe, carry = guard.step(q_cmd, clipped)
-                    q_cmd = q_cmd + safe
-                    clone.step(JointDelta(tuple((float(v) for v in safe)), grip))
-                    n += 1
-                    if clone.protective_stop is not None:
-                        return (False, f'protective stop {clone.protective_stop}', n)
-                    f = self._robot_fixture_force(clone)
-                    if f > self.VERIFY_FIXTURE_N:
-                        return (False, f'robot on the fixture {f:.0f} N', n)
-                    if time.monotonic() - t0 > budget:
-                        return (False, over, n)
-                    want = carry + (want - clipped)
-                    if np.abs(want).max() <= 0.002:
-                        break
-                if n > self.VERIFY_MAX_STEPS:
-                    return (False, f'no end in {self.VERIFY_MAX_STEPS} steps', n)
-            if time.monotonic() - t0 > budget:
-                return (False, over, n)
-            for _ in range(30):
-                clone.step(JointDelta((0.0,) * 6, grip))
-            ev = clone.evaluate()
-        except Exception as exc:
-            return (False, f'expert stopped ({exc!r})'[:120], n)
-        st = next((g for g in ev.goals if g.goal.part == goal.part), None)
-        if st is None or not st.pose_ok:
-            return (False, 'not seated in the twin', n)
-        if not (st.released and st.at_rest):
-            return (False, 'seated but still held or moving', n)
-        return (True, f'seated, Q {st.quality:.2f}', n)
 
     def _checked(self, gen):
         while True:
@@ -1386,10 +1150,6 @@ class EngineTwinPlanner:
         try:
             yield from ex.gripper(1.0, 4)
             pos, rot = ex.fk(self.twin.env.target)
-            if pos[2] < 0.3 and getattr(self, '_slow_rise', False):
-                self._slow_rise = False
-                yield from ex.line(np.array([pos[0], pos[1], min(0.3, pos[2] + 0.05)]), rot, 0.006)
-                pos, rot = ex.fk(self.twin.env.target)
             if pos[2] < 0.3:
                 yield from ex.line(np.array([pos[0], pos[1], 0.3]), rot, 0.02)
         except Exception as exc:
