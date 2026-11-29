@@ -1,5 +1,5 @@
 {
   "contract": "v0",
   "schema_version": 3,
-  "entry_point": "bank.router:BankPolicy"
+  "entry_point": "policy.sim2real:Sim2RealPolicy"
 }
