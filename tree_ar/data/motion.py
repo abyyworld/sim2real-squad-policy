@@ -820,6 +820,20 @@ def lean_params(src=None) -> dict:
         p['transit'] = False
     return p
 
+def _real_transit_cell() -> bool:
+    if os.environ.get('RC_REAL_TRANSIT_FORCE', '').strip().lower() in ('1', 'on', 'yes', 'true'):
+        return True
+    m = os.environ.get('RC_REAL_MODE', 'off').strip().lower()
+    if m in ('', 'off'):
+        return False
+    if m == 'on':
+        return True
+    try:
+        from perception.real_mode import _LATCH
+    except ImportError:
+        return False
+    return any(_LATCH.values())
+
 class _Captured(Exception):
 
     def __init__(self, goal) -> None:
@@ -830,6 +844,8 @@ class LeanExpert(Expert):
 
     def __init__(self, env, scene=None, trust_planned_grasp: bool=False, params=None, motion=None) -> None:
         self.lean = lean_params(motion)
+        if _real_transit_cell():
+            self.lean['transit_fixture_margin'] = max(float(self.lean.get('transit_fixture_margin', 0.0)), float(os.environ.get('RC_REAL_TRANSIT_MARGIN', '0.03')))
         ep = _ex.ExpertParams.load(params)
         if self.lean['expert']:
             ep = dataclasses.replace(ep)
