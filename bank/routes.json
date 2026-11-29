@@ -34,10 +34,18 @@
       "RC_NUT_TWIN_ALIGN": "1"
     },
     "1": {
-      "RC_TRANSIT": "0"
+      "RC_TRANSIT": "0",
+      "RC_LEAN_PARAMS": "joint_speed=0.06"
     },
     "4": {
-      "RC_TRANSIT": "0"
+      "RC_TRANSIT": "0",
+      "RC_LEAN_PARAMS": "joint_speed=0.06"
+    },
+    "2": {
+      "RC_LEAN_PARAMS": "joint_speed=0.06"
+    },
+    "3": {
+      "RC_LEAN_PARAMS": "joint_speed=0.06"
     }
   },
   "fallback": {
