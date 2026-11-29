@@ -357,7 +357,7 @@ class Expert:
         mujoco.mj_kinematics(self.m, d)
         mujoco.mj_collision(self.m, d)
         self._held_geoms()
-        robot = self._arm_geoms() | self._grip_g
+        robot = self._arm_geoms() | self._grip_g | self._mount_g
         if not hasattr(self, "_upper_arm"):  # links the hand can fold back onto (not the wrists next to it)
             names = ("shoulder_collision", "upper_arm_joint_collision", "upper_arm_collision", "forearm_collision")
             self._upper_arm = {mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in names} - {-1}
@@ -626,9 +626,10 @@ class Expert:
         for i in range(d.ncon):
             c = d.contact[i]
             g1, g2 = c.geom1, c.geom2
-            if (g1 in self._grip_g) == (g2 in self._grip_g) or c.dist >= margin:
+            hand = self._grip_g | self._mount_g
+            if (g1 in hand) == (g2 in hand) or c.dist >= margin:
                 continue
-            other = g2 if g1 in self._grip_g else g1
+            other = g2 if g1 in hand else g1
             if self.m.geom(other).name.startswith("fixture"):
                 return False
         return True
@@ -724,6 +725,11 @@ class Expert:
             self._parts_g = {i for i in range(self.m.ngeom) if self.m.geom_bodyid[i] in bodies}
             self._grip_g = {i for i in range(self.m.ngeom) if self.m.body(self.m.geom_bodyid[i]).name.startswith("gripper/")
                             and self.m.geom_contype[i]}
+            # The wrist mount / camera on tool0, checked against the fixture only (unchecked before: a sideways palm
+            # over a near-base bore set the mount plate on the fixture top, the bolt pivoted in the fingers and
+            # toppled; against the table too, it rejected good tilted nut placements).
+            self._mount_g = {i for i in range(self.m.ngeom) if self.m.geom_bodyid[i] == self._tool0
+                             and self.m.geom_contype[i]}
         return self._parts_g
 
     def arm_clear(self, q: np.ndarray, margin: float = 0.015, grip_margin: float = 0.002) -> bool:
@@ -735,7 +741,7 @@ class Expert:
         mujoco.mj_kinematics(self.m, d)
         mujoco.mj_collision(self.m, d)
         arm, parts = self._arm_geoms(), self._held_geoms()
-        grip = self._grip_g
+        grip, mount = self._grip_g, self._mount_g
         for i in range(d.ncon):
             c = d.contact[i]
             g1, g2 = c.geom1, c.geom2
@@ -745,6 +751,10 @@ class Expert:
                 self.clash = f"{self.m.geom(g1).name}|{self.m.geom(g2).name}"
                 return False
             if (g1 in grip) != (g2 in grip) and c.dist < grip_margin:
+                self.clash = f"{self.m.geom(g1).name}|{self.m.geom(g2).name}"
+                return False
+            if (g1 in mount) != (g2 in mount) and c.dist < grip_margin \
+                    and (self.m.geom(g2 if g1 in mount else g1).name or "").startswith("fixture"):
                 self.clash = f"{self.m.geom(g1).name}|{self.m.geom(g2).name}"
                 return False
         return True
@@ -880,7 +890,11 @@ class Expert:
 
     def place_poses(self, name: str, positions: list[np.ndarray], targets_r: list[np.ndarray],
                     release_dz: float = 0.004, open_width: float = 0.05) -> Iterator[dict]:
-        """Put the held part at one of (positions[i], targets_r[i]): the feasible one nearest in joints."""
+        """Put the held part at one of (positions[i], targets_r[i]): the feasible one nearest in joints. With
+        `self._back_off` > 0 (set by lay_down around its call), the open hand first slides that far back along its
+        approach axis (off the part's end) before it rises: straight up from a tilted release, the fingers dragged
+        a falling bolt upright again. An attribute, not a keyword: data/motion.py overrides this signature."""
+        back_off = float(getattr(self, "_back_off", 0.0) or 0.0)
         self.mark(f"place {name}")
         env = self.env
         yield from self.settle()
@@ -953,6 +967,15 @@ class Expert:
         yield from self._line_or(pp, rp, 0.004, q_rel)
         yield from self.settle(40)
         yield from self.gripper(self.open_for(open_width))
+        if back_off > 0:
+            back = pp - rp[:, 2] * back_off
+            try:
+                yield from self.line(back, rp, 0.012)
+                yield from self.line(back + np.array([0.0, 0.0, max(0.0, float(pre[2] - back[2]))]), rp, 0.012)
+            except RuntimeError:
+                self.mark("back-off failed")
+            yield from self._line_or(high, rp, self.p.retreat_speed, q_high)
+            return
         yield from self._line_or(pre, rp, 0.012, q_pre)
         yield from self._line_or(high, rp, self.p.retreat_speed, q_high)
 
@@ -1160,7 +1183,11 @@ class Expert:
 
         # Task 36: the spot is chosen by testing these TILTED releases (IK + clearance), nearest clear spot first;
         # free_spot's top-down check alone sent far-out standing bolts (x ~0.89) to spots no tilted release reaches.
-        yield from stagingmod.place_near(self, name, near, poses, release_dz=0.0, open_width=part.across_flats)
+        self._back_off = 0.06
+        try:
+            yield from stagingmod.place_near(self, name, near, poses, release_dz=0.0, open_width=part.across_flats)
+        finally:
+            self._back_off = 0.0
 
     def bolt_to_hole(self, goal) -> Iterator[dict]:
         env = self.env
