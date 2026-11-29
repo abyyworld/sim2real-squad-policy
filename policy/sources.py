@@ -107,6 +107,25 @@ def make_planner(mode: str, obs: dict[str, Any], config: dict) -> Planner:
     raise ValueError(f"unknown RC_MODE {mode!r}")
 
 
+def fallback_planner(mode: str, obs: dict[str, Any], config: dict) -> Planner | None:
+    """The planner of last resort in the middle of an episode (sim2real.Session._produce, after a planner
+    exception): in estimate mode the arm-only twin (perception/twin.py) through this file's own start path,
+    whatever a build has put in EstimatePlanner.start's place (the engine twin). `obs` is the step-0 observation
+    with "_resume", "_home" and "_now": the arm twin resumes from where the arm is (it syncs to "_now" before
+    its first action), goes back to the start view and estimates again. None: no planner can take over."""
+    if mode != "estimate":
+        return None
+    return _ARM_START(EstimatePlanner, obs, config)
+
+
+def resume_planner(mode: str, obs: dict[str, Any], config: dict) -> Planner | None:
+    """The planner that takes over after a planner exception, before the fallback's last try. The arm twin too,
+    until a build's own planner can resume: it would have to start from the arm as "_now" has it and from what
+    has been done since step 0 (the engine twin keeps its own commanded target from the joints it is built
+    with, so built again in mid-episode it would offset every move). A build may replace this function."""
+    return fallback_planner(mode, obs, config)
+
+
 # ---------------------------------------------------------------------------------------- oracle
 _ENVS: dict[str, Any] = {}
 
@@ -498,7 +517,7 @@ def with_text_goals(scene, obs: dict[str, Any]):
     scene.image_targets = image
     scene.reread_goals = lambda parts: read_goals(parts, image, instruction, tray_xy=tray[:2] if tray else None)
     if text:
-        text = _which_part_from_image(text, scene.targets, instruction)
+        text = _which_part_from_image(text, scene.targets, instruction, scene.parts)
         text = _views_win_where(text, scene.targets, instruction, scene.parts)
         text = _keep_image_seats(text, scene.targets, instruction, scene.parts)
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
@@ -513,9 +532,45 @@ def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None) -
     _relabel_missing_kind(parts, instruction)
     text = text_targets(parts, instruction, tray_xy=tray_xy)
     if not text:
-        return [dict(t) for t in image]
-    text = _views_win_where(_which_part_from_image(text, image, instruction), image, instruction, parts)
+        return _seats_from_views(parts, image, instruction)
+    text = _views_win_where(_which_part_from_image(text, image, instruction, parts), image, instruction, parts)
     return _keep_image_seats(text, image, instruction, parts)
+
+
+def _seats_from_views(parts: list, image: list[dict], instruction: str) -> list[dict]:
+    """The text gave no goal (goals_text returns [] for a seat named by rank: "the largest hole", "the middle hex
+    pocket"), so the goal views decide. They are right about WHICH seat is filled, but they name the part by the
+    seat's own size, and a seat can take a smaller part (an M24 nut pressed into the M30 pocket: the views say
+    nut_m30, no such part exists and nothing was done: random set r1_013 / r1_027). A view goal whose class no
+    part has goes to the one part of that kind the instruction names, when exactly one is free."""
+    import re
+
+    named = {k for k in ("bolt", "nut", "washer") if re.search(rf"\b{k}s?\b", instruction.lower())}
+    kind = lambda k: str(k).split("_")[0]  # noqa: E731
+    out = [dict(t) for t in image]
+    taken = {str(t.get("kit_id")) for t in out if any(str(p.kit_id) == str(t.get("kit_id")) for p in parts)}
+    for t in out:
+        kit = str(t.get("kit_id"))
+        if kit in taken or kind(kit) not in named:
+            continue
+        free = [i for i, p in enumerate(parts) if kind(p.kit_id) == kind(kit) and str(p.kit_id) not in taken]
+        if len(free) == 1:
+            p = parts[free[0]]
+            m_part, m_seat = re.search(r"_m(\d+)", str(p.kit_id)), re.search(r"_m(\d+)", str(t.get("seat") or ""))
+            if (kind(kit) in ("bolt", "nut") and str(t.get("seat") or "").split("_")[0] in ("bore", "hex")
+                    and m_part and m_seat and int(m_part.group(1)) > int(m_seat.group(1))):
+                # A part cannot go into a seat SMALLER than itself (an M30 bolt into the M16 bore, an M36 nut into
+                # the M30 pocket): the views saw it seated there, so its detected size was wrong. Take the views'
+                # class (a smaller part in a bigger seat, the M24 nut in the M30 pocket, keeps its own class).
+                _log(f"goal views: {kit} -> {t.get('seat')}; the instruction's {kind(kit)} was read as {p.kit_id}, "
+                     f"too big for that seat: relabelled {kit}")
+                p.kit_id = kit
+            else:
+                _log(f"goal views: {kit} -> {t.get('seat')}, no such part: the instruction's {kind(kit)} is "
+                     f"{p.kit_id}")
+            t.update(kit_id=p.kit_id, part_index=free[0], source="views seat")
+            taken.add(str(p.kit_id))
+    return out
 
 
 # The instruction names the seat itself ("the M30 pocket", "the largest hole", "the middle hex pocket"): the
@@ -548,6 +603,9 @@ def _views_win_where(text: list[dict], image: list[dict], instruction: str, part
             continue
         if any(kind(v["kit_id"]) == k and v["seat"] == seat for v in views):
             continue  # the views agree (or show this kind there too)
+        i0 = t.get("part_index")
+        if parts is not None and i0 is not None and 0 <= int(i0) < len(parts) and getattr(parts[int(i0)], "confirmed", False):
+            continue  # a close look measured this part's size (the arm twin marks it): its text seat is not "one off"
         taken = {str(o.get("seat")) for o in out}
         cands = [v for v in views if kind(v["kit_id"]) == k and v["seat"].split("_")[0] == seat.split("_")[0]
                  and v["seat"] not in taken and v["seat"] not in used]
@@ -556,13 +614,19 @@ def _views_win_where(text: list[dict], image: list[dict], instruction: str, part
                 _log(f"goal views: {t['kit_id']} -> {seat} disagrees, {len(cands)} view seats: text kept")
             continue
         v = cands[0]
-        used.add(v["seat"])
+        used.add(v["seat"])  # consider this suggestion once, including when the evidence below rejects it
+        idx = t.get("part_index")
+        if parts is not None and idx is not None and 0 <= int(idx) < len(parts):
+            kit = parts[int(idx)].kit_id
+            if (kit == t["kit_id"] and kit != v["kit_id"]
+                    and seat.split("_")[-1] == kit.split("_")[-1].split("x")[0]
+                    and any(i.get("kit_id") == kit and i.get("seat") == seat for i in image)):
+                continue  # the goal views also show this detected part's text-selected seat
         _log(f"goal views win on where: {t['kit_id']} -> {seat} becomes {v['kit_id']} -> {v['seat']} "
              f"(the instruction names no seat; the detected size was likely one off)")
         for o in out:  # a washer under this bolt follows it
             if o is not t and kind(o.get("kit_id")) == "washer" and str(o.get("seat")) == seat:
                 o["seat"] = v["seat"]
-        idx = t.get("part_index")
         if parts is not None and idx is not None and 0 <= int(idx) < len(parts) \
                 and not any(str(p.kit_id) == v["kit_id"] for j, p in enumerate(parts) if j != int(idx)):
             _log(f"part {idx} relabelled {parts[int(idx)].kit_id} -> {v['kit_id']} (the goal views' class there)")
@@ -579,6 +643,8 @@ def _views_win_where(text: list[dict], image: list[dict], instruction: str, part
 _TRAY_MOVE = re.compile(
     r"(?:put|place|drop|carry|move|set) (?:the |a )?(bolt|nut|washer) "
     r"(?:over to|to|into|inside|in|onto|on) the tray")
+_PICK_THEN_MOVE = re.compile(
+    r"\bpick up (?:the |a )?(bolt|nut|washer) and (put|place|drop|carry|move|set) it\b")
 
 
 def _explicit_tray_moves(goals: list[dict], instruction: str, parts: list) -> bool:
@@ -586,6 +652,8 @@ def _explicit_tray_moves(goals: list[dict], instruction: str, parts: list) -> bo
     if not goals or any(g.get("seat") != "tray" for g in goals):
         return False
     sentence = " ".join(instruction.lower().split()).rstrip(".")
+    # Bind "it" only to the immediately preceding pickup, before splitting goal clauses.
+    sentence, pickups = _PICK_THEN_MOVE.subn(r"\2 the \1", sentence)
     clauses = re.split(r"(?:,? (?:and then|and|then) |[.;] )", sentence)
     if len(clauses) != len(goals):
         return False
@@ -593,8 +661,10 @@ def _explicit_tray_moves(goals: list[dict], instruction: str, parts: list) -> bo
         move = _TRAY_MOVE.fullmatch(clause)
         if not move:
             return False
-        kits = [p.kit_id for p in parts if p.kit_id.startswith(move[1] + "_")]
-        if kits != [goal.get("kit_id")]:
+        matches = [p for p in parts if p.kit_id.startswith(move[1] + "_")]
+        if len(matches) != 1 or matches[0].kit_id != goal.get("kit_id"):
+            return False
+        if pickups and getattr(matches[0], "text_relabelled", False):
             return False
     return True
 
@@ -647,6 +717,8 @@ def _text_short_of(goals: list[dict], kit: str, instruction: str) -> bool:
         text = (instruction or "").lower()
     if not re.search(rf"\b{kind}s?\b", text):
         return False
+    # A selection from a group names one mover. Count any later clause separately.
+    text = re.sub(rf"\b(?:smaller|larger|smallest|largest) of (?:the )?(?:two|three) {kind}s\b", kind, text)
     words = {"both": 2, "two": 2, "three": 3, "pair": 2}
     plural = re.findall(rf"\b(both|two|three|pair of|all|every|each)?\s*(?:the\s+|of the\s+)?(?:\w+\s+)?{kind}s\b", text)
     mentioned = len(re.findall(rf"\b{kind}\b", text))
@@ -672,13 +744,15 @@ def _relabel_missing_kind(parts: list, instruction: str) -> None:
     for want, other in (("nut", "washer"), ("washer", "nut")):
         if want not in named or other in named or any(kind(p) == want for p in parts):
             continue
-        cands = [p for p in parts if kind(p) == other and p.kit_id in width]
+        # (not a part a close look has measured: the arm twin marks those `confirmed`, and a ring is a ring)
+        cands = [p for p in parts if kind(p) == other and p.kit_id in width and not getattr(p, "confirmed", False)]
         if not cands:
             continue
         p = max(cands, key=lambda q: width[q.kit_id])
         new = min((k for k in width if k.startswith(want + "_")), key=lambda k: abs(width[k] - width[p.kit_id]))
         _log(f"text names a {want}, the detector saw none: {p.kit_id} relabelled {new}")
         p.kit_id = new
+        p.text_relabelled = True  # keep the inference visible to pickup-pronoun checks on re-read
 
 
 # Words that say WHICH part of a kind the instruction means: with one of them the text is exact and the goal
@@ -687,7 +761,7 @@ _QUALIFIED = __import__("re").compile(
     r"\b(small|short|larg|big|long|middle|medium|both|two|all|each|every|nearer|closer|farther|further|other)", __import__("re").I)
 
 
-def _which_part_from_image(text: list[dict], image: list[dict], instruction: str) -> list[dict]:
+def _which_part_from_image(text: list[dict], image: list[dict], instruction: str, parts: list) -> list[dict]:
     """"Set the bolt down in the tray" does not say WHICH bolt, and clutter bolts lie on the table: the text
     parser then took a clutter M16 for the task's M30 (bolt_to_tray seed 500: 0 points). When the instruction
     does not name the text target's size and the goal views show another part of the same kind going to the
@@ -695,6 +769,9 @@ def _which_part_from_image(text: list[dict], image: list[dict], instruction: str
     when the instruction qualifies the part (smaller / larger / both / nearer ...): the text is exact then."""
     import re
 
+    # A view can disambiguate detected movers only if its proposed kit can bind to one.
+    here = {str(p.kit_id) for p in parts}
+    image = [i for i in image or [] if str(i.get("kit_id")) in here]
     out, used = [], set()
     for t in text:
         m = re.match(r"(bolt|nut|washer)_m(\d+)", str(t["kit_id"]))
@@ -746,7 +823,11 @@ class EstimatePlanner:
                 _log(f"estimate: perception.grasp_check not importable ({exc}); no grasp retry")
             else:
                 return RetryTwinPlanner(obs, scene)
-        return TwinPlanner(obs, scene)
+        # "_resume": sim2real rebuilt the planner in the middle of an episode (after a planner exception)
+        return TwinPlanner(obs, scene, resume=bool(obs.get("_resume")))
+
+
+_ARM_START = EstimatePlanner.start.__func__  # this file's own start path (the arm twin): see fallback_planner
 
 
 # ---------------------------------------------------------------------------------------- smolvla

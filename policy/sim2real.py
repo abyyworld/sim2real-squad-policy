@@ -68,6 +68,9 @@ MAX_DELTA = 0.049
 TRACK_GUARD = 0.15  # rad of lag between our commanded target and the measured joints
 REBASE_AFTER = 20  # consecutive guard holds before re-basing the target on the measured joints
 MAX_SESSIONS = 8
+# Planner rebuilds after an exception, before the mode's fallback planner gets its one try.
+# RC_PLANNER_RESTARTS=-1: hold at the first planner exception, as before.
+RESTARTS = int(os.environ.get("RC_PLANNER_RESTARTS", "2"))
 MODES = ("estimate", "oracle", "smolvla", "hold")
 
 
@@ -134,35 +137,88 @@ class Session:
 
     # ---------------------------------------------------------------- producer
     def _produce(self, obs: dict[str, Any], mode: str, config: dict) -> None:
-        t0 = time.monotonic()
+        """Build the planner and keep the action queue fed. A planner exception no longer holds the arm for the
+        rest of the episode (hold = no score): a planner that can take over in mid-episode is built
+        (sources.resume_planner), RESTARTS times at most; then the mode's fallback planner
+        (sources.fallback_planner) gets one try; only when that fails too does the arm hold. In estimate mode
+        both are the arm twin unless a build gives its own planner a resume. What the failed planner left in
+        the queue is dropped.
+
+        The resuming planner gets the STEP-0 observation (images and joints of the start view, the only view the
+        estimator is built for: from a later one, arm in the picture, it returned a turned fixture and phantom
+        parts, and the rebuilt twin moved the wrong parts) plus "_resume" (the number of failures so far),
+        "_home" (the step-0 joints) and "_now" (the newest observation, with the target really commanded in its
+        "_target"). It must take the arm from where "_now" has it (a planner that assumes the arm at the joints
+        it is built with would offset every move: that is why this is not make_planner again) and find out
+        what has been done since step 0 (the arm twin goes back to the start view, estimates again and redoes
+        what is not at its seat)."""
+        failures, used = 0, -1
+        first, home = obs, [float(v) for v in obs["proprio"]["joint_pos"]]
         try:
-            planner = sources.make_planner(mode, obs, config)
-            _log(f"{self.episode_id}: task {obs.get('task_id')!r}, planner {type(planner).__name__} "
-                 f"ready in {time.monotonic() - t0:.2f} s")
-            used = -1
-            while not self.stop and not planner.done:
-                with self.cond:
-                    if getattr(planner, "closed_loop", False):
-                        # one chunk at a time, each from an observation newer than the last one used
-                        while (self.queue or self.latest[0] <= used) and not self.stop:
-                            self.cond.wait(0.5)
-                        used, obs_now = self.latest
+            while not self.stop:
+                t0 = time.monotonic()
+                try:
+                    if not failures:
+                        planner = sources.make_planner(mode, obs, config)
                     else:
-                        while len(self.queue) >= AHEAD and not self.stop:
-                            self.cond.wait(0.5)
-                        obs_now = None
-                if self.stop:
-                    break
-                batch = planner.produce(getattr(planner, "chunk", CHUNK), obs_now)
-                with self.cond:
-                    self.queue.extend(batch)
-                    self.cond.notify_all()
-        except Exception as exc:
-            _log(f"{self.episode_id}: planner failed ({exc!r}); holding after the queued actions")
+                        planner = (sources.resume_planner if failures <= RESTARTS else sources.fallback_planner)(
+                            mode, obs, config)
+                        if planner is None:
+                            _log(f"{self.episode_id}: no planner can take over in mode {mode!r}; holding")
+                            break
+                    _log(f"{self.episode_id}: task {obs.get('task_id')!r}, planner {type(planner).__name__} "
+                         f"ready in {time.monotonic() - t0:.2f} s" + (f" (after {failures} failures)" if failures else ""))
+                    self._drive(planner, used)
+                    break  # the planner is done, or the session was stopped
+                except Exception as exc:
+                    failures += 1
+                    if failures > RESTARTS + 1:
+                        _log(f"{self.episode_id}: planner failed ({exc!r}); the fallback failed too: holding")
+                        break
+                    _log(f"{self.episode_id}: planner failed ({exc!r}); "
+                         + (f"a resuming planner takes over (restart {failures} of {RESTARTS})"
+                            if failures <= RESTARTS else "RESTARTS USED UP: the fallback planner takes over"))
+                    fresh = self._fresh_obs()
+                    if fresh is None:
+                        break
+                    # the new planner's first chunk comes from the newest observation itself
+                    used, obs = fresh[0] - 1, {**first, "_resume": failures, "_home": home, "_now": fresh[1]}
         finally:
             with self.cond:
                 self.finished = True
                 self.cond.notify_all()
+
+    def _drive(self, planner, used: int) -> None:
+        """Feed the queue from `planner` until it is done or the session stops; `used` is the step of the newest
+        observation it has already seen."""
+        while not self.stop and not planner.done:
+            with self.cond:
+                if getattr(planner, "closed_loop", False):
+                    # one chunk at a time, each from an observation newer than the last one used
+                    while (self.queue or self.latest[0] <= used) and not self.stop:
+                        self.cond.wait(0.5)
+                    used, obs_now = self.latest
+                else:
+                    while len(self.queue) >= AHEAD and not self.stop:
+                        self.cond.wait(0.5)
+                    obs_now = None
+            if self.stop:
+                break
+            batch = planner.produce(getattr(planner, "chunk", CHUNK), obs_now)
+            with self.cond:
+                self.queue.extend(batch)
+                self.cond.notify_all()
+
+    def _fresh_obs(self) -> tuple[int, dict] | None:
+        """After a planner failure: drop its queued actions and wait for the next observation (its "_target" is
+        then the target really commanded). None when the session was stopped meanwhile."""
+        with self.cond:
+            self.queue.clear()
+            seen = self.latest[0]
+            self.cond.notify_all()
+            while self.latest[0] <= seen and not self.stop:
+                self.cond.wait(0.5)
+            return None if self.stop else self.latest
 
     # ---------------------------------------------------------------- replies
     def reply(self, step: int, joint_pos: np.ndarray, obs: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -336,6 +336,8 @@ def blobs(mask: np.ndarray, contrast: np.ndarray, sat: np.ndarray, blocked: np.n
         out.append({"pix": np.stack([fy, fx], 1), "area": int(comp.sum()), "filled": max(int(len(fy)), 1), "dv": float(c.mean()), "dv_max": float(np.percentile(c, 90)),
                     "bright": float(np.mean(c > 60)), "perim": perim, "tex": float(np.std(c) / max(1.0, c.mean())),
                     "sat": float(sat[ys, xs].mean()),
+                    "edge": bool(xs.min() <= 1 or ys.min() <= 1 or xs.max() >= mask.shape[1] - 2
+                                 or ys.max() >= mask.shape[0] - 2),
                     "touch": bool(near_block is not None and near_block[ys, xs].any())
                     or bool(xs.min() <= 1 or ys.min() <= 1 or xs.max() >= mask.shape[1] - 2 or ys.max() >= mask.shape[0] - 2)})
     return out
@@ -373,7 +375,7 @@ def blob_features(b: dict, cam: Camera) -> dict:
             "circ": 4 * math.pi * b["filled"] / max(perim * perim, 1e-6), "bright": b.get("bright", 0.0), "tex": b.get("tex", 0.0),
             "pix": b["pix"], "major_xy": (float(major[0]), float(major[1])), "minor_len": float(np.ptp(qm) + px) * 1000,
             "uv": (uc, vc), "head_uv": head, "tip_uv": tip, "head_conf": float(abs(wa - wb) / max(wa + wb, 1e-6)), "dv": b["dv"], "dv_max": b["dv_max"], "sat": b["sat"],
-            "touch": b["touch"], "area": b["area"]}
+            "touch": b["touch"], "edge": b.get("edge", False), "area": b["area"]}
 
 
 def top_height(pix: np.ndarray, cam: Camera, xy, z_max: float = 0.16) -> float:
@@ -569,6 +571,9 @@ def _load_cov_model() -> dict:
 COV_MODEL = _load_cov_model()
 
 
+CUT_UNDERSIZE = 0.35  # how much of the usual penalty a cut blob pays for being smaller than a class
+
+
 def class_loglik(f: dict, view: str = "wrist") -> dict[str, float]:
     """Log-likelihood of each kit class (best pose) for one blob seen in `view`. Classes the view's model
     lacks (never seen there in the fitting renders) get the best modelled value minus 3: no evidence either
@@ -576,9 +581,19 @@ def class_loglik(f: dict, view: str = "wrist") -> dict[str, float]:
     out: dict[str, float] = {}
     models = COV_MODEL.get("models", {}).get(view)
     if models:
-        x = np.array([f[k] for k in COV_MODEL["features"]], float)
+        feats = COV_MODEL["features"]
+        x = np.array([f[k] for k in feats], float)
+        cut = bool(f.get("edge"))  # cut by the image border (a blob touching the fixture or gripper is mostly whole)
+        size = np.array([k in ("len", "wid", "dia") for k in feats])
         for (cls, _), (m, sd, ci, logdet) in models.items():
             z = (x - m) / sd
+            if cut:
+                # A blob cut by the image border shows only part of the part: its
+                # size is a lower bound (smaller than the class costs little, bigger costs in full) and its
+                # hole says nothing.
+                z = np.where(size, np.where(z < 0, CUT_UNDERSIZE * z, z), 0.0)
+                out[cls] = max(out.get(cls, -np.inf), float(-0.5 * z @ z))
+                continue
             out[cls] = max(out.get(cls, -np.inf), float(-0.5 * z @ ci @ z - np.sum(np.log(sd)) - 0.5 * logdet))
     else:
         x = np.array([f["len"], f["wid"], f["hole"]])
@@ -665,22 +680,27 @@ def fuse_parts(views: dict[str, list[dict]], cams: dict[str, Camera], max_gap: f
                     continue
                 v0, f0 = next(iter(q["views"].items()))
                 gap, mid = _ray_gap(cams[v0], f0["uv"], cams[view], p["uv"])
+                dxy = float(np.linalg.norm(p["xy"] - q["xy"]))
+                if view == "left":
+                    # The low left view: centroid rays of a long or tall part miss each other, its table position
+                    # is rough, and big blobs (sun stripes) have rays that pass near everything. Candidates: rays
+                    # meet, positions agree, or the part's position projects into the blob's box; among them the
+                    # blob whose own position is nearest wins, whole blobs before cut ones.
+                    ok = (gap < max_gap and -0.02 < mid[2] < 0.16) or dxy < max_dist
+                    if not ok:
+                        pix = p["pix"]
+                        r0, r1 = pix[:, 0].min() - 6, pix[:, 0].max() + 6
+                        c0, c1 = pix[:, 1].min() - 6, pix[:, 1].max() + 6
+                        uv, _ = cams[view].project(np.array([[q["xy"][0], q["xy"][1], z] for z in (0.005, 0.02, 0.04)]))
+                        ok = bool(((uv[:, 0] >= c0) & (uv[:, 0] <= c1) & (uv[:, 1] >= r0) & (uv[:, 1] <= r1)).any())
+                    if ok:
+                        tri = mid if (gap < max_gap and -0.02 < mid[2] < 0.16) else None
+                        pairs.append((dxy + (0.05 if p.get("touch") else 0.0), i, j, tri))
+                    continue
                 if gap < max_gap and -0.02 < mid[2] < 0.16:
                     pairs.append((gap, i, j, mid))
-                elif float(np.linalg.norm(p["xy"] - q["xy"])) < max_dist:
-                    pairs.append((max_gap + float(np.linalg.norm(p["xy"] - q["xy"])), i, j, None))
-                elif view == "left":
-                    # The low left view: centroid rays of a long or tall part miss each other and its table
-                    # position is rough. Same part if the part's position (at a few heights) projects into
-                    # this blob's box in the left image.
-                    pix = p["pix"]
-                    r0, r1, c0, c1 = pix[:, 0].min() - 6, pix[:, 0].max() + 6, pix[:, 1].min() - 6, pix[:, 1].max() + 6
-                    pts = np.array([[q["xy"][0], q["xy"][1], z] for z in (0.005, 0.02, 0.04)])
-                    uv, _ = cams[view].project(pts)
-                    inside = (uv[:, 0] >= c0) & (uv[:, 0] <= c1) & (uv[:, 1] >= r0) & (uv[:, 1] <= r1)
-                    if inside.any():
-                        d = float(np.min(np.hypot(uv[:, 0] - p["uv"][0], uv[:, 1] - p["uv"][1])))
-                        pairs.append((2 * max_gap + max_dist + d * 1e-3, i, j, None))
+                elif dxy < max_dist:
+                    pairs.append((max_gap + dxy, i, j, None))
         used_p, used_q = set(), set()
         for _, i, j, mid in sorted(pairs, key=lambda t: t[0]):
             if i in used_p or j in used_q:

@@ -189,6 +189,7 @@ class FastExpert(Expert):
         self._contact_stopped = False
         self.plans: list[dict] = []  # per flushed plan: steps, speeds, replans (debugging, EXPERIMENTS rows)
         self._tool0 = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "tool0")
+        _announce(f"fast (FastExpert: planned moves, cruise {self.mp.cruise:g} m/s, joint step {self.mp.joint_step:g} rad)")
 
     # ------------------------------------------------------------ queue (the expert's primitives)
 
@@ -914,3 +915,135 @@ class FastExpert(Expert):
                 return
             self.grip = float(g)
             yield from self._step(tgt - np.asarray(self.real.target, float), g)
+
+
+# ------------------------------------------------------------------------------------------ lean expert
+LEAN_DEFAULTS = {
+    "preopen": True,  # open the fingers on the way to a part instead of standing still until they are open
+    "settle_stall": True,  # a settle ends when the tracking error stops shrinking (the arm rests on a contact)
+    "brisk_lift": False,  # the 4 cm gentle lift start only for thin parts (washers)
+    # ExpertParams overrides. These two are the judged candidate (EXPERIMENTS M10, `lean46p5`: completions 105 = 105,
+    # 0 stops, -41 steps at seed 7300): joint moves at 0.046 rad/step (the expert's 0.040; the clamp is 0.05) and the
+    # 4 mm/step zone before a release 5 cm long instead of 7. NOT transit_z: 0.30 m drops parts in transit (M10 arm C),
+    # 0.27 m and lower trip the 0.6 m/s tool-speed stop.
+    "expert": {"joint_speed": 0.046, "pre_place_offset": 0.05},
+}
+
+
+_ANNOUNCED: set = set()
+
+
+def _announce(line: str) -> None:
+    """Once per process, in the policy log: which motion the expert runs with, so a submitted run can be checked
+    from its log (the first Expert is built in the warm-up, before /readyz). No line = the plain expert:
+    RC_MOTION is off and this module is never imported."""
+    if line not in _ANNOUNCED:
+        _ANNOUNCED.add(line)
+        print(f"[sim2real] motion: {line}", flush=True)
+
+
+def lean_banner(lean: dict, p) -> str:
+    cuts = [text for text, on in (("fingers open on the way", lean["preopen"]),
+                                  ("settle ends on a stalled lag", lean["settle_stall"]),
+                                  ("brisk lift", lean["brisk_lift"])) if on]
+    return (f"lean (joint_speed {p.joint_speed:g}, slow zone {p.pre_place_offset:g} m, transfer height "
+            f"{p.transit_z:g} m; {', '.join(cuts) or 'no dead-time cuts'})")
+
+
+def lean_params(src=None) -> dict:
+    """LEAN_DEFAULTS, overridden by a dict or by RC_LEAN_PARAMS: a JSON object, or `key=value;key=value` (no commas:
+    the judge's --env list splits on them); a key that is not a lean setting is an ExpertParams override."""
+    p = {**LEAN_DEFAULTS, "expert": dict(LEAN_DEFAULTS["expert"])}
+    if src is None:
+        src = os.environ.get("RC_LEAN_PARAMS") or {}
+    if isinstance(src, str):
+        text = src.strip()
+        src = json.loads(text) if text.startswith("{") else {
+            k.strip(): json.loads(v) for k, v in (kv.split("=", 1) for kv in text.split(";") if "=" in kv)}
+    for k, v in src.items():
+        if k == "expert":
+            p["expert"].update(v)
+        elif k in LEAN_DEFAULTS:
+            p[k] = bool(v)
+        else:
+            p["expert"][k] = v
+    return p
+
+
+class LeanExpert(Expert):
+    """Komiljon's `Expert` with its dead time removed and nothing else changed: every move, speed, grasp and
+    placement is the expert's own (step budget of the shipped path, Sun 00:03: a pick stood still 4-13 steps
+    opening the fingers before it moved, and a release onto the tray floor waited out the 25-step settle cap).
+    policy.json `"motion": "lean"` (RC_MOTION=lean) selects it in the engine twin; add `"look": "auto"` (any RC_MOTION
+    that is on switches the twin's looks to "all"). Its defaults also carry two expert parameters, see LEAN_DEFAULTS;
+    RC_LEAN_PARAMS=joint_speed=0.04;pre_place_offset=0.07 gives the dead-time cuts alone."""
+
+    def __init__(self, env, scene=None, trust_planned_grasp: bool = False, params=None, motion=None) -> None:
+        self.lean = lean_params(motion)
+        ep = _ex.ExpertParams.load(params)
+        if self.lean["expert"]:
+            ep = dataclasses.replace(ep)
+            for k, v in self.lean["expert"].items():
+                if not hasattr(ep, k):
+                    raise KeyError(f"unknown expert parameter {k!r}")
+                setattr(ep, k, tuple(v) if isinstance(v, list) else type(getattr(ep, k))(v))
+        super().__init__(env, scene, trust_planned_grasp, ep)
+        self._preopened = False
+        _announce(lean_banner(self.lean, self.p))
+
+    def settle(self, max_steps: int = 25) -> Iterator[dict]:
+        """Hold still until the servo catches up, or until it has stopped catching up: a hand resting on a part
+        or the tray floor keeps its lag for good, and waiting the cap out changes nothing but the step count."""
+        if not self.lean["settle_stall"]:
+            yield from super().settle(max_steps)
+            return
+        prev, flat = math.inf, 0
+        for _ in range(max_steps):
+            lag = float(np.max(np.abs(self.env.data.qpos[:6] - self.env.target)))
+            if lag < self.p.settle_tol:
+                return
+            flat = flat + 1 if lag > prev - 1e-4 else 0
+            if flat >= 2:  # two readings in a row without progress (the test approach() uses)
+                return
+            prev = lag
+            yield from self._emit(np.zeros(6), self.grip)
+
+    def gripper(self, value: float, steps: int | None = None) -> Iterator[dict]:
+        """The expert's gripper command. An OPENING of an empty hand with the 4-step floor is what every pick
+        starts with, right before it rises and travels to the part: command it and go, the fingers finish on the
+        way (the close below checks that they did). A hand that is closed on something (a re-grip) waits as before."""
+        if self.lean["preopen"] and steps == 4 and value != CLOSED and self.grip != CLOSED:
+            self.grip = float(value)
+            self._preopened = True
+            return
+        if value == CLOSED and self._preopened:
+            self._preopened = False
+            last = self.gripper_opening()
+            for _ in range(10):  # normally not one step: the fingers had the whole approach
+                if abs(last - self.grip) <= 0.08:
+                    break
+                yield from self._emit(np.zeros(6), self.grip)
+                now = self.gripper_opening()
+                if abs(now - last) < 0.004:
+                    break
+                last = now
+        yield from super().gripper(value, steps)
+
+    def lift(self, xy: np.ndarray, rot: np.ndarray) -> Iterator[dict]:
+        thin = True  # the expert's gentle 4 cm start unless we know the part is not a washer
+        if self.lean["brisk_lift"] and self.held:
+            try:
+                thin = self.scene.part_spec(self.held[0]).shape == "washer"
+            except Exception:
+                thin = True
+        if thin:
+            yield from super().lift(xy, rot)
+            return
+        p0, _ = self.fk(self.env.target)
+        yield from self.line(np.array([xy[0], xy[1], p0[2] + 0.01]), rot, self.p.near_speed)  # off the table first
+        yield from self.line(np.array([xy[0], xy[1], self.reachable_z(xy, rot) or p0[2] + 0.04]), rot, self.p.lift_speed)
+
+
+if os.environ.get("RC_MOTION", "").strip().lower() == "lean":
+    # perception/engine_twin.py and perception/twin.py import the name FastExpert for any RC_MOTION that is on.
+    FastExpert = LeanExpert  # noqa: F811

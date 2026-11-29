@@ -125,6 +125,48 @@ def face_gaps(xyz, dets: dict[str, list[tuple]], cams: dict, reach_m: float = 0.
     return out
 
 
+def fit_views(xyz0: np.ndarray, obs: list[tuple], z: float, iters: int = 4) -> tuple[np.ndarray, float]:
+    """The point (x, y, z fixed) whose projections best match one pixel per view: obs = [(camera, (u, v))].
+
+    A part the wrist camera does not see used to be put where ONE side camera's ray meets its resting height. The
+    left camera looks along the table (about 15 degrees above it), so one pixel of error there is 5-8 mm along the
+    ray: held-out, parts beyond x = 0.78 m were 8-11 mm off in the median and more than 10 mm off in 40-60% of
+    cases, with either network. The second side camera sees the same part from another direction; a least-squares
+    fit over both pixels at the known height uses each camera for the direction it measures well.
+    Held-out, v5, parts beyond x = 0.78 m (none is in the home wrist view), xy median / share more than 10 mm off:
+    unseen random tasks bolts 9.0 -> 3.5 mm / 45 -> 21%, nuts 7.9 -> 4.2 mm / 43 -> 25%, washers 10.0 -> 2.2 mm /
+    50 -> 12%; our 47 tasks nuts 4.8 -> 2.5 mm / 21 -> 4%, washers 6.7 -> 4.5 mm / 31 -> 25%. Kit ids unchanged
+    (all parts right 90.68 -> 90.64% / 92.92 -> 92.92%). Same gain with v3. refine() then also picks the resting
+    HEIGHT whose fit the views agree on best (smallest rms) instead of the first within side_px: far nuts' state
+    right 93.0 -> 98.6% (ours) / 77.2 -> 80.9% (random), more than 10 mm off 3.0% / 22.7%, far bolts 16.0%, washers
+    10.3%, extra parts per episode 0.060 -> 0.029, kit ids unchanged (90.72% / 92.92%). What is left is a far
+    bolt's pose (standing / lying / leaning right 69%): its centre alone does not say which.
+    Gauss-Newton on (x, y) from xyz0 with a numeric Jacobian; returns (point, rms pixel residual)."""
+    p = np.array([float(xyz0[0]), float(xyz0[1]), float(z)])
+
+    def res(q: np.ndarray) -> np.ndarray:
+        out = []
+        for cam, uv in obs:
+            pr, ok = cam.project(q[None])
+            out += [pr[0, 0] - uv[0], pr[0, 1] - uv[1]] if ok[0] else [0.0, 0.0]
+        return np.asarray(out, float)
+
+    for _ in range(iters):
+        r = res(p)
+        J = np.stack([(res(p + d) - r) / 1e-4 for d in (np.array([1e-4, 0, 0]), np.array([0, 1e-4, 0]))], axis=1)
+        try:
+            step = np.linalg.lstsq(J, -r, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            break
+        if not np.all(np.isfinite(step)) or np.linalg.norm(step) > 0.2:
+            break
+        p[:2] += step
+        if np.linalg.norm(step) < 1e-5:
+            break
+    r = res(p)
+    return p, float(np.sqrt(np.mean(r ** 2)))
+
+
 def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current: str, mode: str = "safe",
                    fit_m: float = 0.011, side_px: float = 12.0, reach_px: float = 150.0) -> tuple[str, tuple, tuple] | None:
     """A bolt's kit id from its MEASURED length, when the measurement contradicts the network's class.
@@ -209,7 +251,12 @@ def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current:
 
 def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_px: float = 12.0,
            min_votes: float = 0.5, merge_m: float = 0.03, virtual: bool = True, dup_m: float = 0.025,
-           real: bool = False, metric: bool | str = False, info: dict | None = None) -> dict[str, list[tuple]]:
+           real: bool = False, metric: bool | str = False, info: dict | None = None,
+           two_view: bool | None = None) -> dict[str, list[tuple]]:
+    import os
+
+    if two_view is None:  # side-only parts placed from BOTH side cameras (fit_views); RC_NET_TWOVIEW=0 turns it off
+        two_view = os.environ.get("RC_NET_TWOVIEW", "1") not in ("0", "off")
     cams = cameras(dets, joint_pos, real)
     if info is not None:
         info["wrist_cam"] = cams["wrist"]  # finish() re-cuts keypoint rays with it
@@ -270,9 +317,31 @@ def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_p
                             continue
                         votes = s + _side_support(cls, xyz, other, cams, dets, side_px)
                         if best is None or votes > best[0] + 1e-6:
-                            best = (votes, ch, xyz)
+                            best = (votes, ch, xyz, (u, v))
                 if best is None or best[0] < min_votes:
                     continue
+                if two_view:  # the same part's peak in the other side view(s): fit the table point to all of them
+                    # ... at EVERY height the class can rest at, keeping the height the views agree on best (rms): the
+                    # vote above only asks "within side_px?", and a wrong height costs centimetres along a shallow ray
+                    cands = []
+                    for z in sorted(PART_CENTRE_Z.get(CENTRE[best[1]], {"": float(best[2][2])}).values()):
+                        start = ray_plane(cams[view], np.array(best[3]), z)
+                        if not np.all(np.isfinite(start)):
+                            continue
+                        obs = [(cams[view], best[3])]
+                        for ov in other:
+                            pr, ok = cams[ov].project(start[None])
+                            near = [(float((u2 - pr[0, 0]) ** 2 + (v2 - pr[0, 1]) ** 2), (u2, v2))
+                                    for c2, u2, v2, _ in dets[ov] if c2 == best[1]] if ok[0] else []
+                            near = [x for x in near if x[0] <= (2.0 * side_px) ** 2]
+                            if near:
+                                obs.append((cams[ov], min(near)[1]))
+                        if len(obs) > 1:
+                            fit, rms = fit_views(start, obs, z)
+                            if np.all(np.isfinite(fit)) and rms <= side_px and np.linalg.norm(fit[:2] - start[:2]) <= 0.08:
+                                cands.append((rms, fit))
+                    if cands:
+                        best = (best[0], best[1], min(cands, key=lambda c: c[0])[1], best[3])
                 if any(np.linalg.norm(best[2][:2] - p[:2]) < merge_m for p in placed):
                     continue
                 uv, _ = cams["wrist"].project(best[2][None])

@@ -278,6 +278,33 @@ class EstimatedScene:
         self._conf[new] = 0.95
         return new
 
+    def add(self, kit: str, pos, rot, conf: float = 0.8) -> str:
+        """A part the estimate never had (found by a wide wrist look); returns its name."""
+        name, k = kit, 1
+        while name in self._parts:
+            k += 1
+            name = f"{kit}#{k}"
+        self._parts[name] = (kit_part(kit), np.asarray(pos, float), np.asarray(rot, float))
+        self._conf[name] = conf
+        return name
+
+    def on_table(self, xy, margin: float = 0.05) -> bool:
+        """A table point in the arm's working area that is not on the fixture (its seats' bounding box + margin)."""
+        x0, y0, yaw = self.fixture_pose
+        c, s_ = math.cos(-yaw), math.sin(-yaw)
+        dx, dy = float(xy[0]) - x0, float(xy[1]) - y0
+        fx, fy = c * dx - s_ * dy, s_ * dx + c * dy
+        seats = facts()["seats_at_origin"].values()
+        lo = [min(v["xy"][i] - v["half"][i] for v in seats) - margin for i in (0, 1)]
+        hi = [max(v["xy"][i] + v["half"][i] for v in seats) + margin for i in (0, 1)]
+        on_fixture = lo[0] < fx < hi[0] and lo[1] < fy < hi[1]
+        return 0.40 < xy[0] < 0.95 and -0.58 < xy[1] < 0.40 and not on_fixture
+
+    def drop(self, name: str) -> None:
+        """A close look says there is no such part (a detection reported twice, a phantom)."""
+        self._parts.pop(name, None)
+        self._conf.pop(name, None)
+
     def part_names(self) -> list[str]:
         return list(self._parts)
 
@@ -473,7 +500,7 @@ class _Feed:
         return self.goals[self.index]
 
 
-LOOK, SURVEY, RESCAN, VERIFY = "LOOK", "SURVEY", "RESCAN", "VERIFY"
+LOOK, SURVEY, RESCAN, VERIFY, SEARCH = "LOOK", "SURVEY", "RESCAN", "VERIFY", "SEARCH"
 
 
 class TwinPlanner:
@@ -485,15 +512,15 @@ class TwinPlanner:
     # calls, but the steps in between run on ArmEnv.advance's guess of the servo and fingers.
     chunk = int(os.environ.get("RC_TWIN_CHUNK", "1"))
 
-    def __init__(self, obs: dict, est) -> None:
+    def __init__(self, obs: dict, est, resume: bool = False) -> None:
         p = obs["proprio"]
         self.scene = EstimatedScene(est)
         self.instruction = str(obs.get("instruction") or "")
         self.image_targets = list(getattr(est, "image_targets", None) or est.targets or [])
         self._reread = getattr(est, "reread_goals", None)  # sources.with_text_goals: the policy's goal reading
         self.ambiguous = any(t.get("ambiguous") for t in est.targets or [])
-        if not self.scene.goals and not self._uncertain():
-            raise RuntimeError(f"no goals from the estimate (targets {est.targets})")
+        if not self.scene._parts:
+            raise RuntimeError(f"no parts in the estimate (targets {est.targets})")
         self.env = ArmEnv(np.asarray(p["joint_pos"], float), float(p.get("gripper", 1.0)), self.scene.fixture_pose)
         self.expert = _expert_class()(self.env, scene=self.scene, trust_planned_grasp=True)
         if os.environ.get("RC_TWIN_MEASURE_GRASP", "1") == "1":
@@ -511,13 +538,33 @@ class TwinPlanner:
             self._look_after_lay_nut()
         self._estimate = getattr(est, "estimate_again", None)  # sources: the policy's own estimate, for a rescan
         self._net = getattr(est, "estimator", None)  # the loaded keypoint network, None with the classical detector
-        self._q_home = np.asarray(p["joint_pos"], float).copy()  # the start view the estimator is built for
+        # the start view the estimator is built for ("_home": the episode's step-0 joints, given when the policy
+        # rebuilds the planner in the middle of an episode, sim2real.Session._produce)
+        self._q_home = np.asarray(obs.get("_home") or p["joint_pos"], float).copy()
         self._redo_goals: list | None = None
         self._verdict: str | None = None
         self._look_ok: bool | None = None
+        self._seen: dict[str, np.ndarray] = {}  # parts a close look has measured: name -> table xy
+        self._doubtful: set[str] = set()  # low-confidence parts with nothing there that could be them
+        self._surveyed: set[str] = set()
+        self._placed: set[str] = set()
+        self._reclass: tuple | None = None  # (name, kit id, measurement): the pre-grasp look read another size
+        self._cut = False  # the last survey look had the part's blob cut by the image border
+        self._resuming = False  # `_resume` is taking the scene of its rescan, whatever is left to do
+        # the goals as the start view gave them (class, seat), for a resume: later views only say where parts are
+        self._targets0 = [{k: v for k, v in t.items() if k not in ("part_index", "on_index")} for t in est.targets or []]
+        # how many goals of each kind the first reading had (also those with no part to give them to)
+        self._wanted = collections.Counter(str(t.get("kit_id")).split("_")[0] for t in est.targets or [])
+        self._found: set[str] = set()  # parts a wide look added: a close look comes before their grasp
+        self._views: list | None = None  # hand poses for the wide looks, planned when first needed
+        self._replans = 0
         self._kinds_before: collections.Counter = collections.Counter()
         self._goals_before: tuple = ()
-        self.gen = self._run()
+        if not self.scene.goals and self._reread is not None:
+            # e.g. the goal views name a class no part has (they call a part by its seat's size): the twin's own
+            # reading gives that seat to the part of the kind the instruction names (sources.read_goals)
+            self._replan_goals()
+        self.gen = self._resume() if resume else self._run()
         self.done = False
         self._last_grip = float(p.get("gripper", 1.0))
 
@@ -572,23 +619,52 @@ class TwinPlanner:
         throws) is logged, the hand is cleared, and the remaining goals go on; the failed one gets one more
         try after the others (audit bug C: one exception used to hold the arm for the rest of the episode)."""
         ex = self.expert
-        if self._needs_survey():
-            # Uncertain detections first (a washer reported as a second bolt, an M16 bolt as an M24): a close
-            # look gives each one's true size, then the goals are read again with the corrected parts.
-            self._kinds_before = collections.Counter(n.split("_")[0] for n in self.scene._parts)
-            self._goals_before = tuple(self.scene.goals)
-            for name in self._uncertain():
-                try:
-                    pos = self.scene._parts[name][1]
-                    if (yield from self._to_look_at(pos[:2], None)):
-                        yield (SURVEY, name)
-                except Exception as exc:
-                    _log(f"survey of {name} skipped ({exc!r})")
-            self._replan_goals()
+        yield from self._survey_uncertain()
+        yield from self._complete_goal_set()
         self._goals = list(self.scene.goals)
         yield from self._do_goals(list(self.scene.goals))
         yield from self._redo_unfinished()
         while True:  # park: hold still so the parts settle and the success hold completes
+            yield {"values": [0.0] * 6, "gripper": ex.grip}
+
+    def _survey_uncertain(self):
+        """Uncertain detections first (a washer reported as a second bolt, an M16 bolt as an M24): a close look
+        gives each one's true size, then the goals are read again with the corrected parts."""
+        if not self._needs_survey():
+            return
+        self._kinds_before = collections.Counter(n.split("_")[0] for n in self.scene._parts)
+        self._goals_before = tuple(self.scene.goals)
+        for name in self._uncertain():
+            try:
+                yield from self._survey(name)  # (a part an earlier look dropped is skipped there)
+            except Exception as exc:
+                _log(f"survey of {name} skipped ({exc!r})")
+        self._replan_goals()
+
+    def _resume(self):
+        """The planner was rebuilt in the middle of an episode (sim2real restarts it after an exception), from
+        the step-0 observation: the scene is as the start view showed it and what has been done since is not
+        known. So: hand open, straight up, back to the start view and estimate again there. The fixture and the
+        goals (class -> seat) stay those of the start view; the new estimate only says where the parts are now,
+        so no goal goes to a class the start view did not name. Goals whose part is at its seat count as done;
+        the rest go through the usual steps: uncertain parts get their close look, then the goals."""
+        ex = self.expert
+        self._resuming = True
+        try:
+            yield from self._rescan_from_home(0)
+        except Exception as exc:
+            _log(f"resume: going back to the start view failed ({exc!r})")
+        self._resuming = False
+        at_seat = lambda g: g.part in self.scene._parts and self._at_seat(self.scene, g)  # noqa: E731
+        self._placed.update(g.part for g in self.scene.goals if at_seat(g))
+        _log(f"resume: at their seats {sorted(self._placed)}; goals "
+             f"{[(g.part, g.seat or 'on ' + g.on) for g in self.scene.goals]}")
+        yield from self._survey_uncertain()
+        yield from self._complete_goal_set()
+        self._goals = list(self.scene.goals)
+        yield from self._do_goals([g for g in self._goals if g.part not in self._placed and not at_seat(g)])
+        yield from self._redo_unfinished()
+        while True:
             yield {"values": [0.0] * 6, "gripper": ex.grip}
 
     def _do_goals(self, todo: list, strict: bool = False):
@@ -606,10 +682,14 @@ class TwinPlanner:
                     if (yield from self._to_look(goal.on)):  # the bolt the washer goes over: its tip must be exact
                         yield (LOOK, goal.on)
                 self._look_ok = None
+                self._reclass = None
                 if (strict or self._wants_look(goal)) and (yield from self._to_look(goal.part)):
                     yield (LOOK, goal.part)
-                if strict and not self._look_ok:
-                    _log(f"redo {what}: the close look did not confirm the part; left alone")
+                if self._reclass is not None and not strict and self._replans < 4:
+                    todo[:] = [g for g in self._apply_reclass() if tries.get(g, 0) < 2]
+                    continue
+                if (strict or goal.part in self._found) and not self._look_ok:
+                    _log(f"{'redo ' if strict else ''}{what}: the close look did not confirm the part; left alone")
                     continue
                 yield from self._lay_on_edge_nut(goal.part)
                 gen = ex.actions()
@@ -619,6 +699,7 @@ class TwinPlanner:
                         break  # the expert is parked (a FastExpert first sends its queued retreat)
                     yield a
                 self.done_goals.append(what)
+                self._placed.add(goal.part)
             except Exception as exc:
                 tries[goal] = tries.get(goal, 0) + 1
                 again = tries[goal] < 2
@@ -826,18 +907,25 @@ class TwinPlanner:
                 return
             x, y, yaw = self.scene.fixture_pose
             est.fixture = {**(est.fixture or {}), "pos": [x, y, 0.0], "yaw": yaw}  # the seats stay where planned
+            if self._resuming:
+                # The goals stay those of the start view. Read again in mid-episode they go wrong: a nut that is
+                # already seated is no longer seen, and "the nut" became a clutter M20 nut for the M24 pocket.
+                est.targets = [dict(t) for t in self._targets0]
             new = EstimatedScene(est)
             left = [g for g in new.goals if not self._at_seat(new, g) and new._conf.get(g.part, 0.0) >= self.MIN_CONF]
             _log(f"redo {round_}: the episode is still running; parts "
                  f"{[(n, [round(float(v), 3) for v in new._parts[n][1][:2]]) for n in new._parts]}; "
                  f"not at their seats: {[(g.part, g.seat or 'on ' + g.on) for g in left]}")
-            if not left:
+            if not left and not self._resuming:
                 return
             self.scene = new
             self.expert.scene = new
             self.expert.held = None
+            self._seen, self._doubtful, self._surveyed, self._found = {}, set(), set(), set()  # names of the old scene
             self.image_targets = list(getattr(est, "image_targets", None) or est.targets or [])
             self._reread = getattr(est, "reread_goals", None)
+            if self._resuming:  # any later re-read maps the start view's goals onto the parts as they are now
+                self.image_targets, self._reread = [dict(t) for t in self._targets0], None
             self._redo_goals = left
             self.looks.append(f"redo {round_}: {len(left)} goals")
         except Exception as exc:
@@ -885,6 +973,8 @@ class TwinPlanner:
     def _wants_look(self, goal) -> bool:
         if self.look in ("0", "off", "no"):
             return False
+        if goal.part in self._found:
+            return True  # seen only from afar
         if self.look == "all" or not (goal.seat == "tray" and not goal.pose):
             return True
         part = self.scene.part_spec(goal.part)
@@ -920,81 +1010,191 @@ class TwinPlanner:
         return (not goals or self.ambiguous or len(goals) < getattr(self.scene, "targets_wanted", len(goals))
                 or any(g.part in low or (g.on and g.on in low) for g in goals))
 
+    FIT_OK = 0.10  # size error (wrist_look._size_error) within which a close-up blob passes as a kit class
+    SURVEY_SHIFT = 0.06  # how far from the believed place the survey accepts the part
+
+    @staticmethod
+    def _dims(d: dict) -> dict:
+        return dict(shape=d["shape"], across_flats=d["across_flats"], thickness=d["thickness"], length=d["length"],
+                    head_height=d["head_height"], outer_diameter=d["outer_diameter"])
+
+    def _fits(self, rgb, q, pos, R, why: list | None = None) -> list:
+        """Every kit class the blob at `pos` passes as, by size AND shape (wrist_look: a lying bolt shows its
+        head, a flat nut is a hexagon with a hole, a washer a round ring), best first: [(size error, kit, m)].
+        (Ranked by length alone, a 115 x 61 mm bright patch around an M24 nut "fit" an M30 bolt 3 % off and the
+        nut lost its goal: random set r1_027.)"""
+        from .wrist_look import _looks_like, _size_error, measure_part
+
+        out = []
+        for kit, d in facts()["kit"].items():
+            dims = self._dims(d)
+            # (max_shift: the class is in question, so the place is too: a lying bolt taken for a nut had the
+            # "nut" at one end of it, 38 mm from the bolt's middle)
+            m = measure_part(rgb, q, kit, dims, pos[:2], "", axis_hint=R[:, 0], why=why if why is not None else [],
+                             max_shift=self.SURVEY_SHIFT)
+            if m is None or not _looks_like(m, dims):
+                continue
+            if d["shape"] == "nut" and m["state"] == "flat" and float(m.get("hole", 0.0)) < 0.12:
+                continue  # a filled hexagon is a bolt standing on its head, not a nut
+            if m["state"] == "lying" and not 0.6 * d["across_flats"] <= 0.001 * m["blob_mm"][1] <= 1.5 * d["across_flats"]:
+                continue  # a lying bolt is as wide as its head (a 90 x 65 mm bright patch is not an M24 bolt)
+            out.append((float(_size_error(m, dims)), kit, m))
+        return sorted(out, key=lambda f: f[0] + float(f[2].get("shift_mm", 0.0)) / 2000.0)  # ties: the nearer blob
+
+    def _nothing_there(self, rgb, q, name: str) -> bool:
+        """True when no blob near part `name`'s believed place could be it in ANY pose: from above a part is
+        never smaller than its head / its flats / its ring (an M30 bolt "leaning" where only a 24 mm clutter nut
+        lies: random set r1_013). Blobs cut by the image border (fixture, gripper) and the blobs of parts already
+        measured do not count."""
+        from . import wrist_look as wl
+        from .classical import gripper_mask
+        from .fk import wrist_camera
+
+        part, pos, _ = self.scene._parts[name]
+        least = part.outer_diameter if part.shape == "washer" else part.across_flats
+        near = 0.02 + 0.5 * (part.length + part.head_height if part.shape == "bolt" else least)
+        cam = wrist_camera(q)
+        for b in wl._blob_candidates(wl._mask(rgb, gripper_mask(rgb.shape[:2]), 45.0)):
+            if b["edge"]:
+                continue
+            pts = wl._plane_points(cam, b["u"], b["v"], 0.01)
+            c = pts.mean(0)
+            if float(np.linalg.norm(c - pos[:2])) > near:
+                continue
+            if any(n != name and n in self.scene._parts
+                   and float(np.linalg.norm(xy - c)) < self.scene._parts[n][0].footprint + 0.01
+                   for n, xy in self._seen.items()):
+                continue  # (a piece of) a part already measured
+            _, _, _, along, across = wl._extent(pts)
+            if max(float(np.ptp(along)), float(np.ptp(across))) >= 0.7 * least:
+                return False
+        return True
+
+    @staticmethod
+    def _top_width(part: TwinPart, state: str) -> float:
+        """The shortest dimension of a part seen from above."""
+        if part.shape == "washer":
+            return part.outer_diameter
+        return part.thickness if state == "on_edge" else part.across_flats
+
+    def _same_object(self, name: str, kit: str, m: dict) -> str | None:
+        """The measured part another look already gave, if `m` (class `kit`) lies in it: two parts cannot be
+        nearer than half the sum of their widths."""
+        xy, w = np.asarray(m["pos"][:2], float), self._top_width(kit_part(kit), m["state"])
+        for n, at in self._seen.items():
+            if n == name or n not in self.scene._parts:
+                continue
+            other, _, R = self.scene._parts[n]
+            state = "on_edge" if other.shape == "nut" and abs(R[2, 2]) <= 0.7 else "flat"
+            if float(np.linalg.norm(at - xy)) < 0.45 * (w + self._top_width(other, state)):
+                return n
+        return None
+
+    @staticmethod
+    def _top_extent(part: TwinPart, state: str) -> float:
+        """The longest dimension of a part seen from above."""
+        if part.shape == "bolt":
+            return part.length + part.head_height if state == "lying" else 1.155 * part.across_flats
+        return part.outer_diameter if part.shape == "washer" else 1.155 * part.across_flats
+
+    @staticmethod
+    def _rot_of(kit: str, m: dict) -> np.ndarray:
+        if kit.startswith("bolt") or m["state"] == "on_edge":
+            return part_rotation(kit, m["axis"])
+        yaw = m.get("flat_yaw", 0.0)
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        return np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+
     def _survey_part(self, obs: dict, name: str) -> None:
-        """Classify the part under the camera from its measured size: every kit class is tried against the
-        close-up blob (perception/wrist_look.py) and the best fit in length and width wins."""
+        """What lies under the camera where part `name` is believed to be: every kit class is tried against the
+        close-up (`_fits`). The part takes the class that fits. A part that turns out to be one already measured
+        is dropped (one object reported twice). A part with nothing there that could be it is marked doubtful:
+        it gets a goal only when the parts a look has confirmed cannot carry the goals (`_replan_goals`)."""
         try:
             from .estimator import decode_image
-            from .wrist_look import measure_part
 
+            self._surveyed.add(name)
             if name not in self.scene._parts:
                 return
             part, pos, R = self.scene._parts[name]
             rgb, q = decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"]
+            why: list = []
+            believed = self._top_extent(part, "lying" if abs(R[2, 0]) <= 0.3 else "standing")
+            sure = self.scene._conf.get(name, 1.0) >= self.MIN_CONF
             fits = []
-            for kit, d in facts()["kit"].items():
-                dims = dict(shape=d["shape"], across_flats=d["across_flats"], thickness=d["thickness"], length=d["length"],
-                            head_height=d["head_height"], outer_diameter=d["outer_diameter"])
-                m = measure_part(rgb, q, kit, dims, pos[:2], "", axis_hint=R[:, 0], why=[])
-                if m is None:
-                    continue
-                L, W = (v / 1000.0 for v in m["blob_mm"])
-                af, th, od = d["across_flats"], d["thickness"], d["outer_diameter"]
-                rel = lambda got, want: abs(got - want) / max(want, 1e-6)  # noqa: E731
-                if d["shape"] == "bolt":
-                    err = rel(L, d["length"] + d["head_height"]) if m["state"] == "lying" else rel(L, 1.1 * af) + 0.05
-                elif d["shape"] == "nut":
-                    err = (rel(L, 1.155 * af) + rel(W, th)) / 2 if m["state"] == "on_edge" else \
-                        (rel(L, 1.155 * af) + rel(W, af)) / 2 + (0.0 if "hex" in m else 0.08)
-                else:
-                    err = (rel(L, od) + rel(W, od)) / 2
+            for err, kit, m in self._fits(rgb, q, pos, R, why):
+                size = self._top_extent(kit_part(kit), m["state"])
+                if err > self.FIT_OK or 0.001 * float(m.get("shift_mm", 0.0)) > 0.5 * size + 0.005:
+                    continue  # not this size, or a neighbour: the blob must cover the believed place
+                if sure and kit != part.part_id and size < 0.6 * believed:
+                    continue  # what the detector was sure of is not a much smaller thing next to it (a 30 mm
+                    # clutter blob "was" a standing M16 where a lying M30 bolt had its blob cut: r1_026)
                 fits.append((err, kit, m))
-            if any(k.startswith("nut") and "hex" in m for _, k, m in fits):  # a hexagon outline: not a washer
-                fits = [(e + (0.08 if k.startswith("washer") else 0.0), k, m) for e, k, m in fits]
             if not fits:
-                _log(f"survey {name}: no kit class fits the blob there; kept as {part.part_id}")
-                return
-            err, kit, m = min(fits, key=lambda f: f[0])
-            if err > 0.2:
-                _log(f"survey {name}: best fit {kit} is {100 * err:.0f}% off; kept as {part.part_id}")
-                return
-            new_kind = kit.split("_")[0]
-            if new_kind != part.shape:
-                # A leaning bolt seen from above is a short solid blob that fits an on-edge nut (eval seed 503:
-                # the M16 became nut_m30#2 and the goals went to the M24). A bolt only becomes a nut on a
-                # hexagon outline or a hole, a washer on a hole. (Not limited to the kinds the instruction
-                # names: clutter can be any kind; eval seed 513's "bolt" really is a clutter washer.)
-                hole = float(m.get("hole", 0.0))
-                proof = ("hex" in m or hole > 0.15) if new_kind == "nut" else hole > 0.15 if new_kind == "washer" else True
-                if part.shape == "bolt" and not proof:
-                    _log(f"survey {name}: looks like {kit} (blob {m['blob_mm']} mm, hole {hole:.2f}) but kept as "
-                         f"{part.part_id}: no hexagon or hole")
+                if any("cut by the image border" in str(w) for w in why) and not self._cut:
+                    self._cut = True  # the caller looks again from further back (`_survey`)
+                    _log(f"survey {name}: the blob there is cut by the image border")
                     return
-            if kit.startswith("bolt") or m["state"] == "on_edge":
-                rot = part_rotation(kit, m["axis"])
-            else:
-                yaw = m.get("flat_yaw", 0.0)
-                c, s_ = math.cos(yaw), math.sin(yaw)
-                rot = np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
-            new = self.scene.reclassify(name, kit, m["pos"], rot)
-            _log(f"survey {name}: {kit} ({m['state']}, blob {m['blob_mm']} mm, fit {100 * err:.0f}% off) -> {new}")
+                if self.scene._conf.get(name, 1.0) < self.MIN_CONF and self._nothing_there(rgb, q, name):
+                    self._doubtful.add(name)
+                    _log(f"survey {name}: nothing there that could be a {part.part_id}; doubtful")
+                else:
+                    _log(f"survey {name}: no kit class fits the blob there; kept as {part.part_id}")
+                return
+            err, kit, m = fits[0]
+            own = next((f for f in fits if f[1] == part.part_id), None)
+            if own is not None and own[0] <= err + 0.03:
+                err, kit, m = own  # as believed, when that fits about as well
+            if part.shape == "bolt" and not kit.startswith("bolt") and m["state"] != "flat":
+                # A leaning bolt seen from above is a short solid blob that fits an on-edge nut (eval seed 503:
+                # the M16 became nut_m30#2 and the goals went to the M24). A bolt becomes a nut or a washer only
+                # on the shape `_fits` asks of a flat one: a hexagon with a hole, a ring.
+                _log(f"survey {name}: looks like {kit} ({m['state']}, blob {m['blob_mm']} mm) but kept as "
+                     f"{part.part_id}: no hexagon or hole")
+                return
+            xy = np.asarray(m["pos"][:2], float)
+            same = self._same_object(name, kit, m)
+            if same is not None:
+                self.scene.drop(name)
+                _log(f"survey {name}: what is there is {same}, already measured: dropped (one part reported twice)")
+                self.looks.append(f"survey {name}: is {same}")
+                return
+            new = self.scene.reclassify(name, kit, m["pos"], self._rot_of(kit, m))
+            self._seen[new] = xy
+            _log(f"survey {name}: {kit} ({m['state']}, blob {m['blob_mm']} mm, size {100 * err:.0f}% off) -> {new}")
             self.looks.append(f"survey {name} -> {new}")
         except Exception as exc:
             _log(f"survey of {name} failed ({exc!r}); kept the estimate")
 
+    def _read(self, names: list) -> tuple:
+        """The policy's own goal reading (sources.read_goals: instruction text + goal views) for these parts:
+        (targets, the parts as it read them; it may relabel a nut / washer no close look has confirmed)."""
+        from types import SimpleNamespace
+
+        scene = self.scene
+        parts = [SimpleNamespace(kit_id=scene._parts[n][0].part_id, pos=scene._parts[n][1].tolist(),
+                                 conf=scene._conf.get(n, 1.0), confirmed=n in self._seen) for n in names]
+        return self._reread(parts), parts
+
     def _replan_goals(self) -> None:
-        """Read the goals again with the surveyed parts, through the policy's own reading (sources.read_goals:
-        instruction text + goal views), which may also relabel a nut / washer."""
+        """Read the goals again with the parts as the close looks left them. Two readings with equally many
+        goals: the one that needs no doubtful part wins, and the doubtful parts leave the scene."""
         scene = self.scene
         names = list(scene._parts)
         targets, index_names = self.image_targets, {}
         try:
             if self._reread is not None:
-                from types import SimpleNamespace
-
-                parts = [SimpleNamespace(kit_id=scene._parts[n][0].part_id, pos=scene._parts[n][1].tolist(),
-                                         conf=scene._conf.get(n, 1.0)) for n in names]
-                targets = self._reread(parts)
+                targets, parts = self._read(names)
+                sure = [n for n in names if n not in self._doubtful]
+                if len(sure) < len(names):
+                    usable = lambda ts, ps: sum(1 for t in ts if any(p.kit_id == t.get("kit_id") for p in ps))  # noqa: E731
+                    t2, p2 = self._read(sure)
+                    if t2 and usable(t2, p2) >= usable(targets, parts):
+                        gone = [n for n in names if n in self._doubtful]
+                        _log(f"goals: read without {gone} (nothing where the estimate had them)")
+                        for n in gone:
+                            scene.drop(n)
+                        names, targets, parts = sure, t2, p2
                 for i, (n, p) in enumerate(zip(names, parts)):
                     if p.kit_id != scene._parts[n][0].part_id and p.kit_id in facts()["kit"]:
                         conf = scene._conf.get(n, 1.0)
@@ -1020,9 +1220,177 @@ class TwinPlanner:
         scene.set_targets(targets, index_names)
         _log(f"goals after the survey: {[(g.part, g.seat or 'on ' + g.on, g.pose) for g in scene.goals]}")
 
-    def _to_look_at(self, xy, yaw: float | None):
+    LOOK_BACK = 0.06
+
+    def _survey(self, name: str):
+        """Look at part `name` from straight above and classify it. Straight above puts it near the top of the
+        wrist image (the camera is tilted 22.5 degrees), where a long part is cut by the border (an M30 bolt
+        believed to be a nut: no class fit, random set r1_021): then one more look from LOOK_BACK further back,
+        which brings it towards the middle of the image."""
+        if name not in self.scene._parts:
+            return
+        self._cut = False
+        if (yield from self._to_look_at(self.scene._parts[name][1][:2], None)):
+            yield (SURVEY, name)
+        if self._cut and name in self.scene._parts:
+            if (yield from self._to_look_at(self.scene._parts[name][1][:2], None, back=self.LOOK_BACK)):
+                yield (SURVEY, name)
+        self._cut = False
+
+    def _missing_kinds(self) -> set:
+        """The kinds of part with fewer goals than wanted: a kind the instruction names that no goal has, or
+        fewer goals of a kind than the first reading had."""
+        named = {k for k in ("bolt", "nut", "washer") if re.search(rf"\b{k}s?\b", self.instruction.lower())}
+        have: collections.Counter = collections.Counter()
+        for g in self.scene.goals:
+            if g.part in self.scene._parts:
+                have[self.scene.part_spec(g.part).shape] += 1
+            if g.on and g.on in self.scene._parts:
+                have[self.scene.part_spec(g.on).shape] += 0 if have[self.scene.part_spec(g.on).shape] else 1
+        return {k for k in named if not have[k]} | {k for k in named if have[k] < self._wanted[k]}
+
+    def _complete_goal_set(self):
+        """Goals are missing: the instruction names a kind of part that no goal has, or the first reading had
+        more goals of a kind (a lying bolt read as a nut at confidence 1: its goal was dropped and the "nut"
+        went to the tray, random set r1_021; a washer the detector never reported: r1_011). First up to two
+        wide looks over the table for parts the estimate never had (those behind the parked gripper at step 0);
+        then a close look at the parts no look has measured yet, nearest first. The goals are read again after
+        each. RC_TWIN_COMPLETE=0 turns it off."""
+        if os.environ.get("RC_TWIN_COMPLETE", "1") == "0" or self.look in ("0", "off", "no") or self._reread is None:
+            return
+        for _ in range(6):
+            missing = self._missing_kinds()
+            if not missing:
+                return
+            if self._views is None:
+                self._views = self._plan_views()
+            left = [n for n in self.scene._parts if n not in self._seen and n not in self._surveyed]
+            self._kinds_before = collections.Counter(n.split("_")[0] for n in self.scene._parts)
+            self._goals_before = tuple(self.scene.goals)
+            try:
+                if self._views:  # first: a part never reported is the usual cause, and a wide look changes no part
+                    _log(f"goals are missing for {sorted(missing)}: a wide look over the table")
+                    if (yield from self._to_view(*self._views.pop(0))):
+                        yield (SEARCH, tuple(sorted(missing)))
+                elif left:
+                    palm = self.expert.fk(self.env.target)[0]
+                    name = min(left, key=lambda n: float(np.linalg.norm(self.scene._parts[n][1][:2] - palm[:2])))
+                    _log(f"goals are missing for {sorted(missing)}: looking at {name}")
+                    self._surveyed.add(name)
+                    yield from self._survey(name)
+                else:
+                    return
+            except Exception as exc:
+                _log(f"completing the goals: look skipped ({exc!r})")
+                continue
+            self._replan_goals()
+
+    def _plan_views(self, n: int = 2) -> list:
+        """Up to `n` hand poses whose wrist views together hold most of the table in front of the fixture. Each
+        is the reachable pose (hand over a 3 x 3 grid of table points, four headings) that shows the most table
+        points no earlier view has, in the part of the picture clear of the fingers and of the border (a part
+        cut by the border is not measured; one fixed view from the table's middle had the missing washer there)."""
+        ex = self.expert
+        from .fk import wrist_camera
+
+        E = sys.modules[type(ex).__module__]
+        grid = np.array([[x, y, 0.01] for x in np.arange(0.45, 0.93, 0.04) for y in np.arange(-0.54, -0.04, 0.04)])
+        grid = grid[[self.scene.on_table(g[:2], 0.0) for g in grid]]
+        cands = []
+        for cx in (0.58, 0.70, 0.82):
+            for cy in (-0.42, -0.30, -0.18):
+                for yaw in (0.0, math.pi / 2, math.pi, -math.pi / 2):
+                    rot = E._top_down(yaw)
+                    z = ex.reachable_z(np.array([cx, cy]), rot)
+                    if z is None:
+                        continue
+                    q = next((q for q in (ex.ik(np.array([cx, cy, z]), rot, sd) for sd in ex._seeds())
+                              if q is not None), None)
+                    if q is None:
+                        continue
+                    uv, ok = wrist_camera(q).project(grid)
+                    seen = ok & (uv[:, 0] > 30) & (uv[:, 0] < 610) & (uv[:, 1] > 30) & (uv[:, 1] < 205)
+                    cands.append((seen, np.array([cx, cy, z]), rot))
+        views, covered = [], np.zeros(len(grid), bool)
+        for _ in range(n):
+            if not cands:
+                break
+            best = max(cands, key=lambda c: int(np.sum(c[0] & ~covered)))
+            if int(np.sum(best[0] & ~covered)) < 4:
+                break
+            views.append((best[1], best[2]))
+            covered |= best[0]
+        _log(f"wide looks planned: {len(views)}, holding {int(covered.sum())} of {len(grid)} table points")
+        return views
+
+    def _to_view(self, target, rot):
+        """Bring the hand to a wide-look pose (`_plan_views`)."""
+        ex, env = self.expert, self.env
+        E = sys.modules[type(ex).__module__]
+        flush = getattr(ex, "_flush", None)
+        if flush is not None:
+            yield from flush()
+        palm, prot = ex.fk(env.target)
+        if palm[2] < E.SAFE_Z - 0.01:
+            yield from ex.line(np.array([palm[0], palm[1], E.SAFE_Z]), prot, E.RETREAT)
+        yield from ex.move(target, rot)
+        yield from ex.settle()
+        if flush is not None:
+            yield from flush()
+        return True
+
+    def _search_view(self, obs: dict, kinds: tuple) -> None:
+        """Parts of `kinds` in this wide wrist view that the scene does not have (wrist_look.survey: a blob that
+        fits a kit class in size and shape within 8 %), on the table and off the fixture. Only classes that can
+        be a goal part (classical.GOAL_KITS): the small nuts and washers are clutter."""
+        try:
+            from .classical import GOAL_KITS
+            from .estimator import decode_image
+            from .wrist_look import survey
+
+            scene = self.scene
+            kits = {k: self._dims(d) for k, d in facts()["kit"].items() if d["shape"] in kinds and k in GOAL_KITS}
+            known = [p[1][:2] for p in scene._parts.values()]
+            new = survey(decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"], kits, known,
+                         inside=scene.on_table)
+            for m in new:
+                reach = 0.5 * self._top_extent(kit_part(m["kit_id"]), m["state"]) + 0.005
+                for n in [n for n in scene._parts if n not in self._seen and n not in self._found]:
+                    if float(np.linalg.norm(scene._parts[n][1][:2] - np.asarray(m["pos"][:2], float))) < reach:
+                        _log(f"wide look: {n} lies on the {m['kit_id']} found there: the same object, dropped")
+                        scene.drop(n)  # (the detector put a "nut" on one end of a lying bolt: r1_021)
+                name = scene.add(m["kit_id"], m["pos"], self._rot_of(m["kit_id"], m))
+                self._found.add(name)
+                self.looks.append(f"found {name}")
+            _log(f"wide look for {list(kinds)}: " + (", ".join(
+                f"{m['kit_id']} ({m['state']}) at {[round(float(v), 3) for v in m['pos'][:2]]}" for m in new) or "nothing new"))
+        except Exception as exc:
+            _log(f"wide look failed ({exc!r})")
+
+    def _apply_reclass(self) -> list:
+        """The pre-grasp look measured another size than believed: the part takes that class and the goals are
+        read again, so that a part the instruction does not name is not placed. Returns the goals still to do,
+        in the instruction's order."""
+        name, kit, m = self._reclass
+        self._reclass = None
+        kinds = collections.Counter(n.split("_")[0] for n in self.scene._parts)
+        new = self.scene.reclassify(name, kit, m["pos"], self._rot_of(kit, m))
+        self._seen[new] = np.asarray(m["pos"][:2], float)
+        self.looks.append(f"{name}: is {new}")
+        return self._goals_again(kinds, tuple(self._goals))
+
+    def _goals_again(self, kinds_before, goals_before) -> list:
+        """A look changed a part's class in the middle of the goals: read them again; returns those still to do."""
+        self._replans += 1
+        self._kinds_before, self._goals_before = kinds_before, goals_before
+        self._replan_goals()
+        self._goals = list(self.scene.goals)
+        return [g for g in self._goals if g.part not in self._placed]
+
+    def _to_look_at(self, xy, yaw: float | None, back: float = 0.0):
         """Bring the wrist camera straight over table point `xy` at the transfer height (hand heading `yaw`,
-        default as it is). False, with no actions, if the arm cannot get there."""
+        default as it is); `back` metres further along the image's up direction, which moves `xy` from the top
+        of the image towards its middle. False, with no actions, if the arm cannot get there."""
         ex, env = self.expert, self.env
         from .fk import wrist_camera
 
@@ -1038,7 +1406,11 @@ class TwinPlanner:
         q1 = next((q for q in (ex.ik(np.array([xy[0], xy[1], z]), rot, sd) for sd in ex._seeds()) if q is not None), None)
         if q1 is None:
             return False
-        off = wrist_camera(q1).pos[:2] - xy  # camera relative to the palm, for this hand heading
+        cam = wrist_camera(q1)
+        off = cam.pos[:2] - xy  # camera relative to the palm, for this hand heading
+        if back:
+            up = np.asarray(cam.R, float)[:2, 1]
+            xy = xy + back * up / max(float(np.linalg.norm(up)), 1e-9)
         target = None
         for frac in (1.0, 0.6, 0.0):
             at = xy - frac * off
@@ -1151,6 +1523,7 @@ class TwinPlanner:
                 rot = R  # flat as believed: keep the turn about the vertical (the network does not give it)
             moved = 1e3 * float(np.linalg.norm(new_pos[:2] - pos[:2]))
             self.scene._parts[name] = (part, new_pos, rot)
+            self._seen[name] = new_pos[:2].copy()
             self._look_ok = True
             _log(f"look at {name}: network: {state}, moved {moved:.1f} mm (seen as {g.get('seen_as')}, conf {g.get('conf', 0):.2f})")
             self.looks.append(f"{name}: net {moved:.1f} mm")
@@ -1172,7 +1545,13 @@ class TwinPlanner:
                         head_height=part.head_height, outer_diameter=part.outer_diameter)
             why: list = []
             rgb, q = decode_image(obs["images"]["wrist"]), obs["proprio"]["joint_pos"]
-            m = measure_part(rgb, q, part.part_id, dims, pos[:2], state, axis_hint=R[:, 0], why=why)
+            kits = {k: self._dims(d) for k, d in facts()["kit"].items()}
+            m = measure_part(rgb, q, part.part_id, dims, pos[:2], state, axis_hint=R[:, 0], why=why, kits=kits)
+            if m is not None and m.get("kit_id") not in (None, part.part_id):
+                # the size is unambiguous this close (wrist_look.measure_part): the part is of another class
+                _log(f"look at {name}: its size says {m['kit_id']} (blob {m['blob_mm']} mm, errors {m.get('size_err')})")
+                self._reclass, self._look_ok = (name, m["kit_id"], m), False
+                return
             if m is None and self._net_look(rgb, q, name):
                 return  # the keypoint network found it (it also reads a bolt that is still leaning)
             if m is None and part.shape == "bolt" and abs(R[2, 0]) > 0.3:
@@ -1202,14 +1581,38 @@ class TwinPlanner:
                 c, s_ = math.cos(yaw), math.sin(yaw)
                 rot = np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
             self.scene._parts[name] = (part, new_pos, rot)
+            self._seen[name] = new_pos[:2].copy()
             _log(f"look at {name}: {m['state']}, moved {m.get('shift_mm')} mm")
             self.looks.append(f"{name}: {m.get('shift_mm')} mm")
         except Exception as exc:
             _log(f"look at {name} failed ({exc!r}); kept the estimate")
 
     def _marker(self, obs: dict, marker: tuple) -> None:
-        {SURVEY: self._survey_part, RESCAN: self._rescan, VERIFY: self._verify_at_seat}.get(
-            marker[0], self._look_part)(obs, marker[1])
+        self._debug_frame(obs, marker)
+        {SURVEY: self._survey_part, RESCAN: self._rescan, VERIFY: self._verify_at_seat,
+         SEARCH: self._search_view}.get(marker[0], self._look_part)(obs, marker[1])
+
+    def _debug_frame(self, obs: dict, marker: tuple) -> None:
+        """RC_TWIN_DEBUG_DIR (local only): keep the wrist frame and joints of every look, to replay a measurement."""
+        folder = os.environ.get("RC_TWIN_DEBUG_DIR")
+        if not folder:
+            return
+        try:
+            import cv2
+
+            from .estimator import decode_image
+
+            self._frames = getattr(self, "_frames", 0) + 1
+            what = getattr(marker[1], "part", marker[1])
+            what = "-".join(map(str, what)) if isinstance(what, tuple) else what
+            stem = Path(folder) / f"{self._frames:02d}_{marker[0]}_{str(what).replace('#', '-')}"
+            rgb = decode_image(obs["images"]["wrist"])
+            rgb = rgb if rgb.dtype == np.uint8 else np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+            cv2.imwrite(f"{stem}.png", rgb[..., ::-1])
+            believed = {n: [v[1].tolist(), v[2].tolist()] for n, v in self.scene._parts.items()}
+            Path(f"{stem}.json").write_text(json.dumps({"q": list(obs["proprio"]["joint_pos"]), "parts": believed}))
+        except Exception as exc:
+            _log(f"debug frame not saved ({exc!r})")
 
     def produce(self, n: int, obs: dict | None = None) -> list[dict]:
         if obs is not None:
