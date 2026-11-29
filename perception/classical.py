@@ -25,6 +25,7 @@ is a known cyan solid standing on the table, and a resting part's centre can onl
 
 from __future__ import annotations
 
+import collections
 import math
 
 import numpy as np
@@ -1130,15 +1131,17 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     imgs = {v: goal_images[v] for v in gcams}
     targets = G.read_seats(G.seat_measures(imgs, gcams, seats, ex), seats)
     # Goal parts are the start parts that are no longer where they started (clutter and decoys stay put).
-    goal_table = []
+    goal_table, goal_by_view = [], {}
     table_cams = dict(gcams)
     if "left" in cams and "left" in goal_images:  # start parts only the left camera sees need it to tell if they moved
         table_cams["left"] = cams["left"]
     for v, tc in table_cams.items():
         vex = gripper_mask(dilate=6) if v == "wrist" else robot_mask(tc, GOAL_Q)
-        goal_table += [f["xy"] for f in start_parts(goal_images[v], tc, exclude=vex, view=v)]
+        goal_by_view[v] = [f["xy"] for f in start_parts(goal_images[v], tc, exclude=vex, view=v)]
+        goal_table += goal_by_view[v]
     # (a blob that fits no kit class is never a goal part: sun stripes and reflections come and go between views)
-    moved = {i for i in G.moved_parts(parts, goal_table) if not parts[i].get("unexplained")}
+    moved = {i for i in G.moved_parts(parts, goal_table, goal_by_view=goal_by_view)
+             if not parts[i].get("unexplained")}
     counts = G.instruction_kind_counts(instruction)
     forced: dict[int, str] = {}  # start part index -> kit id decided by the goal evidence
 
@@ -1149,29 +1152,78 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     #    parts' own evidence among the classes that physically fit the seat (any bolt that fits a bore, any nut
     #    that fits a pocket: "the smaller nut in the largest pocket" is a legal task), with a small head start
     #    for the seat's own size. Only parts that moved are candidates (when any moved).
+    def seen_whole(i: int) -> bool:
+        """Some view shows the part whole. A fragment (cut by the image border in every view, or seen by one
+        camera only and touching the border, the robot or the fixture there) can be a piece of another part: it
+        may fill a seat the goal views show filled, but it is no evidence for a goal nobody sees ("on a bolt")."""
+        f = list(parts[i]["views"].values())
+        return not (all(x.get("edge") for x in f) or (len(f) == 1 and f[0].get("touch")))
+
+    def n_distinct(idx) -> int:
+        """How many parts these are, at least. A part seen whole counts once. Fragments seen by different
+        cameras can be pieces of ONE part: a standing bolt outside the wrist view is one cut blob in each side
+        view, and the two don't triangulate."""
+        frag = collections.Counter(v for i in idx if not seen_whole(i) for v in parts[i]["views"])
+        return sum(1 for i in idx if seen_whole(i)) + max(frag.values(), default=0)
+
     cand = sorted(moved) if moved else list(range(len(parts)))
-    if targets and cand:
-        from scipy.optimize import linear_sum_assignment
+    # More parts moved than there are filled seats and tray blobs, and a bolt stayed where it was: one part went
+    # ON that bolt, and only a washer can. It joins the assignment as a destination of its own, so the washer
+    # is not taken for a nut's pocket (washer M33 and nut M36 look alike from above).
+    items = {v: G.tray_items(imgs[v], gcams[v], fx, v, ex.get(v) | G.seat_block_mask(gcams[v], targets, ex[v].shape))
+             for v in gcams}
+    n_tray = len(G.read_tray(items, []))
+    stay_bolt0 = [i for i in range(len(parts)) if i not in moved and not parts[i].get("unexplained")
+                  and max(parts[i]["ll"], key=parts[i]["ll"].get).startswith("bolt")]
+    seat_targets = list(targets)
+    if moved and stay_bolt0 and n_distinct(moved) > len(seat_targets) + n_tray:
+        targets = targets + [{"kit_id": "washer_m33", "seat": "", "on": "bolt", "pose": "", "conf": 0.7,
+                              "allowed": kind_classes("washer"), "pseudo": True}]
+    from scipy.optimize import linear_sum_assignment
 
-        def scores(i, t):
-            own = G.SEAT_CLASS.get(t["seat"], "")
-            return {c: parts[i]["ll"][c] + (G.SEAT_PRIOR if c == own and not t.get("over") else 0.0)
-                    - (G.ODD_KIND_PENALTY if t["seat"] in G.HEX_AF and not c.startswith("nut") else 0.0)
-                    - (G.ODD_KIND_PENALTY if t.get("over") and not c.startswith("washer") else 0.0)
-                    + (TEXT_KIND_BONUS if c.split("_")[0] in counts else 0.0)
-                    for c in t["allowed"] if c in parts[i]["ll"]}
+    def scores(i, t):
+        own = G.SEAT_CLASS.get(t["seat"], "")
+        return {c: parts[i]["ll"][c] + (G.SEAT_PRIOR if c == own and not t.get("over") else 0.0)
+                - (G.ODD_KIND_PENALTY if t["seat"] in G.HEX_AF and not c.startswith("nut") else 0.0)
+                - (G.ODD_KIND_PENALTY if t.get("over") and not c.startswith("washer") else 0.0)
+                + (TEXT_KIND_BONUS if c.split("_")[0] in counts else 0.0)
+                for c in t["allowed"] if c in parts[i]["ll"]}
 
-        cost = np.array([[-max(scores(i, t).values()) for t in targets] for i in cand])
-        pairs = [(cand[a_], targets[j]) for a_, j in zip(*linear_sum_assignment(cost))]
+    def assign(tgts):
+        # Which part for which destination: by what each part LOSES against its own best class (a part seen by
+        # three cameras has a lower total than one seen by one; a border-cut fragment fits everything a little),
+        # and a fragment only when no whole part fits.
+        cost = np.array([[-(max(scores(i, t).values(), default=-1e6) - max(parts[i]["ll"].values()))
+                          + (0.0 if seen_whole(i) else FRAGMENT_PENALTY) for t in tgts] for i in cand])
+        pairs = [(cand[a_], tgts[j]) for a_, j in zip(*linear_sum_assignment(cost))]
         # a part is only taken for a seat it can plausibly be in (else the seat's part was not seen at the start)
-        pairs = [(i, t) for i, t in pairs
-                 if max(scores(i, t).values()) >= max(parts[i]["ll"].values()) - SEAT_MAX_LOSS]
+        return [(i, t) for i, t in pairs
+                if max(scores(i, t).values()) >= max(parts[i]["ll"].values())
+                - (WASHER_ON_BOLT_MARGIN if t.get("pseudo") else SEAT_MAX_LOSS)
+                and not (t.get("pseudo") and not seen_whole(i))]
+
+    if targets and cand:
+        pairs = assign(targets)
+        if len(targets) > len(seat_targets) and not any(t.get("pseudo") for _, t in pairs):
+            targets = seat_targets  # no moved part is washer-like enough: the seats alone, undisturbed
+            pairs = assign(targets) if targets else []
         if pairs:  # one of each kit part per scene: the assigned parts get distinct classes
             cmat = np.array([[-scores(i, t).get(c, -1e6) for c in _ALL_CLASSES] for i, t in pairs])
             for r_, c_ in zip(*linear_sum_assignment(cmat)):
                 i, t = pairs[r_]
                 if _ALL_CLASSES[c_] in t["allowed"]:
                     forced[int(i)] = t["kit_id"] = _ALL_CLASSES[c_]
+    pseudo = [t for t in targets if t.get("pseudo")]
+    targets = [t for t in targets if not t.get("pseudo")]
+    for t in pseudo:  # the washer on a bolt: keep it only if a moved part took it; its bolt = the nearest that stayed
+        i = next((i for i, c in forced.items() if c == t["kit_id"] and c.startswith("washer")
+                  and not any(o["kit_id"] == c for o in targets)), None)
+        if i is None:
+            continue
+        j = min(stay_bolt0, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - parts[i]["xy"])))
+        t["on"] = max(kind_classes("bolt"), key=lambda c: parts[j]["ll"][c])
+        t.pop("pseudo")
+        targets.append(t)
     for t in targets:  # a bolt through a part lying over the same bore: on = that part
         if t.get("on") == "under":
             t["on"] = next((o["kit_id"] for o in targets if o.get("over") and o["seat"] == t["seat"]), "")
@@ -1193,8 +1245,7 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     kinds = {k for k, n in left.items() if n > 0} or set(counts)
     bonus = {c: TEXT_KIND_BONUS for c in _ALL_CLASSES if c.split("_")[0] in kinds}
     rest = [i for i in sorted(moved) if i not in forced] if moved else [i for i in range(len(parts)) if i not in forced]
-    items = {v: G.tray_items(imgs[v], gcams[v], fx, v, ex.get(v) | G.seat_block_mask(gcams[v], targets, ex[v].shape))
-             for v in gcams}
+    on_bolt_part = None
     votes = {}
     if box_detector is not None and any(items.values()):
         for v, its in items.items():
@@ -1204,6 +1255,23 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
                 if bx is not None and bx["conf"] >= 0.5:
                     votes[id(it)] = (bx["cls"], bx["conf"])
     tray = G.read_tray(items, [parts[i] for i in rest], bonus, votes, taken=set(forced.values()))
+    stay_bolt = [i for i in range(len(parts)) if i not in moved and i not in forced and not parts[i].get("unexplained")
+                 and max(parts[i]["ll"], key=parts[i]["ll"].get).startswith("bolt")]
+    if moved and len(tray) + sum(1 for i in forced if i in moved) < n_distinct(moved) and rest and stay_bolt:
+        # Fewer parts in the tray than parts that moved, and a bolt that stayed where it was: the missing one
+        # sits ON that bolt, and only a washer can (a nut does not drop over a thread). Keep the most
+        # washer-like moved part out of the tray assignment.
+        def washerness(i):
+            w = max(parts[i]["ll"][c] for c in kind_classes("washer"))
+            return w - max(v for c, v in parts[i]["ll"].items() if not c.startswith("washer"))
+        w_i = max(rest, key=washerness)
+        if washerness(w_i) > -WASHER_ON_BOLT_MARGIN and seen_whole(w_i):
+            keep = [i for i in rest if i != w_i]
+            tray = G.read_tray(items, [parts[i] for i in keep], bonus, votes, taken=set(forced.values()))
+            for t in tray:
+                if t.get("pool_index") is not None:
+                    t["pool_index"] = rest.index(keep[t["pool_index"]])
+            on_bolt_part = w_i
     for t in tray:
         if t.get("pool_index") is not None:
             forced[rest[t["pool_index"]]] = t["kit_id"]
@@ -1211,6 +1279,8 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     unplaced = [i for i in rest if i not in forced] if moved else []
     for i in unplaced:  # moved, but neither in a seat nor seen in the tray: still a goal part, class by evidence
         free_cls = [c for c in _ALL_CLASSES if c not in forced.values()] or _ALL_CLASSES
+        if i == on_bolt_part:
+            free_cls = [c for c in free_cls if c.startswith("washer")] or kind_classes("washer")
         forced[i] = max(free_cls, key=lambda c: parts[i]["ll"][c] + bonus.get(c, 0.0))
     pose = G.instruction_pose(instruction)
     for t in targets:
@@ -1232,7 +1302,7 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     bases = []
     for i in list(unplaced):
         near = [g for g in new_spots if float(np.linalg.norm(g - np.asarray(parts[i]["xy"]))) < 0.06]
-        if near:
+        if near and i != on_bolt_part:
             unplaced.remove(i)
             moved.discard(i)
             forced.pop(i, None)
@@ -1241,23 +1311,14 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
     stay_bolts = [i for i in range(len(parts)) if i not in moved and i not in forced
                   and max(parts[i]["ll"], key=parts[i]["ll"].get).startswith("bolt")]
     for i in unplaced:
+        # The engine's goals end in a seat (tray, bore, pocket) or ON a part; a moved part with neither a seat
+        # nor a tray blob is a washer on a bolt that stayed put. (A part merely moved elsewhere on the table is
+        # not a goal the engine has: no "table" target.)
         cls = forced[i]
-        ring_part = cls.split("_")[0] in ("washer", "nut")
-        if ring_part and (bases or (stay_bolts and (G.washer_on_bolt_asked(instruction) or not new_spots))):
+        if cls.startswith("washer") and (bases or stay_bolts) and seen_whole(i):
             j = min(bases or stay_bolts, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - parts[i]["xy"])))
             base_cls = max((c for c in _ALL_CLASSES if c.startswith("bolt")), key=lambda c: parts[j]["ll"][c])
             targets.append({"kit_id": cls, "seat": "", "on": base_cls, "pose": "", "conf": 0.7})
-        elif new_spots:
-            g = min(new_spots, key=lambda g: float(np.linalg.norm(g - np.asarray(parts[i]["xy"]))))
-            new_spots = [x for x in new_spots if x is not g]
-            near_bolt = [j for j in stay_bolts if float(np.linalg.norm(np.asarray(parts[j]["xy"]) - g)) < 0.07]
-            if ring_part and near_bolt:  # the "new" blob is the ring around a bolt that stayed where it was
-                j = min(near_bolt, key=lambda j: float(np.linalg.norm(np.asarray(parts[j]["xy"]) - g)))
-                base_cls = max((c for c in _ALL_CLASSES if c.startswith("bolt")), key=lambda c: parts[j]["ll"][c])
-                targets.append({"kit_id": cls, "seat": "", "on": base_cls, "pose": "", "conf": 0.7})
-            else:
-                targets.append({"kit_id": cls, "seat": "table", "on": "", "pose": "", "conf": 0.4,
-                                "point": np.r_[g, 0.0]})
     if not moved and G.washer_on_bolt_asked(instruction) and not any(t["kit_id"].startswith("washer") for t in targets):
         def best(prefix):  # no goal evidence at all (e.g. no goal views): the instruction alone
             c = kind_classes(prefix)
@@ -1267,6 +1328,8 @@ def read_goal_targets(goal_images: dict[str, np.ndarray], parts: list[dict], cam
 
 
 SEAT_MAX_LOSS = 25.0  # a part may lose this much log-likelihood, at most, by taking a seat's class
+FRAGMENT_PENALTY = 4.0  # handicap (log-likelihood) of a border-cut / single-view touching blob for a destination
+WASHER_ON_BOLT_MARGIN = 6.0  # how far from washer-like (log-likelihood) the part put on a bolt may be
 TEXT_KIND_BONUS = 8.0  # tie-break (log-likelihood) for a moved part's classes of the kinds the instruction names
 
 

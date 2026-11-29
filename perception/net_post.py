@@ -167,6 +167,150 @@ def fit_views(xyz0: np.ndarray, obs: list[tuple], z: float, iters: int = 4) -> t
     return p, float(np.sqrt(np.mean(r ** 2)))
 
 
+def triangulate(obs: list[tuple], x0: np.ndarray, iters: int = 6) -> tuple[np.ndarray, float]:
+    """The 3D point whose projections best match one pixel per view (obs = [(camera, (u, v))], two views or more):
+    Gauss-Newton on (x, y, z) from x0, numeric Jacobian. Returns (point, rms pixel residual)."""
+    p = np.asarray(x0, float).copy()
+
+    def res(q: np.ndarray) -> np.ndarray:
+        out = []
+        for cam, uv in obs:
+            pr, ok = cam.project(q[None])
+            out += [pr[0, 0] - uv[0], pr[0, 1] - uv[1]] if ok[0] else [0.0, 0.0]
+        return np.asarray(out, float)
+
+    for _ in range(iters):
+        r = res(p)
+        J = np.stack([(res(p + d) - r) / 1e-4 for d in np.eye(3) * 1e-4], axis=1)
+        try:
+            step = np.linalg.lstsq(J, -r, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            break
+        if not np.all(np.isfinite(step)) or np.linalg.norm(step) > 0.3:
+            break
+        p += step
+        if np.linalg.norm(step) < 1e-5:
+            break
+    r = res(p)
+    return p, float(np.sqrt(np.mean(r ** 2)))
+
+
+def far_bolt_pose(cls: str, centre: np.ndarray, views: list[str], cams: dict, dets: dict, px: float = 8.0) -> dict | None:
+    """Pose of a bolt the wrist camera does not see, from its HEAD and TIP in the side views.
+
+    Its centre alone says where it is, not whether it lies, leans or stands, nor which way it points (held-out,
+    beyond x = 0.78 m: state right 69%, no axis at all). In every side view the head and tip peaks of its class are
+    paired so that the centre peak lies between them (45.5% of the way from the head). With pairs in two views or
+    more, each pose the bolt can rest in (lying, leaning, standing: known end heights and length) is fitted to the
+    four or more pixels; the pose that re-projects best wins.
+    Returns {state, head, tip, axis (unit, tip -> head), centre, rms} or None (ends not paired in any view, no pose
+    fits, or two poses fit about equally well). refine() keeps its two-view xy and takes state, axis and height.
+    Held-out, v5, unseen random tasks, bolts not in the home wrist view: standing ones read right 12.8 -> 95.4%
+    (they came out "leaning"), lying ones 100 -> 100% and now with a direction for 144 of 186 (all the right way,
+    none flipped; before: none had one); xy unchanged (4.2 mm lying, 2.3 mm standing); kit ids unchanged; scene
+    state right 91.15 -> 95.41%. Our 47 tasks: identical (no far bolts there)."""
+    try:
+        from .classical import BOLT_CENTRE_FRAC, BOLT_HEAD_H, BOLT_LEN, BOLT_SHAPE
+    except Exception:  # noqa: BLE001
+        return None
+    if cls not in BOLT_LEN:
+        return None
+    L = BOLT_LEN[cls]
+    ends: dict[str, list[tuple]] = {"head": [], "tip": []}
+    for v in views:
+        cam = cams.get(v)
+        if cam is None or v not in dets:
+            continue
+        pr, ok = cam.project(np.stack([centre, centre + [0.01, 0, 0], centre + [0, 0.01, 0], centre + [0, 0, 0.01]]))
+        if not ok.all():
+            continue
+        scale = max(float(np.linalg.norm(pr[i] - pr[0])) for i in (1, 2, 3)) / 0.01  # px per metre, at most
+        reach = 1.3 * L * scale + px
+        peaks = {n: [(u, w, sc) for ch, u, w, sc in dets[v] if CHANNELS[ch] == (cls, n)
+                     and (u - pr[0, 0]) ** 2 + (w - pr[0, 1]) ** 2 <= reach ** 2] for n in ("head", "tip")}
+        best = None
+        for h in peaks["head"]:
+            for t in peaks["tip"]:
+                mid = np.array(h[:2]) + BOLT_CENTRE_FRAC * (np.array(t[:2]) - np.array(h[:2]))
+                d = float(np.linalg.norm(mid - pr[0]))
+                if d <= px and (best is None or d < best[0]):
+                    best = (d, h, t)
+        if best is not None:
+            ends["head"].append((cam, best[1][:2]))
+            ends["tip"].append((cam, best[2][:2]))
+    if not ends["head"]:
+        return None
+    # One view is enough to TEST a pose (4 pixels, 3 unknowns: the spare equation is the bolt's length), and beyond
+    # x = 0.8 m most of the table is seen by one side camera only.
+    # One fit per pose, with what is KNOWN about that pose fixed (end heights, length): unknowns are the head's table
+    # position and, unless it stands, the heading. (Triangulating each end freely is ill-conditioned: the two side
+    # cameras see the far table from nearly opposite sides.) The pose whose model re-projects best wins.
+    zs = 0.5 * BOLT_HEAD_H[cls]
+    shapes = {"standing": (zs, zs + L, 0.0)}
+    for st in ("lying", "leaning"):
+        if st in BOLT_SHAPE.get(cls, {}):
+            zh, zt = BOLT_SHAPE[cls][st]
+            shapes[st] = (zh, zt, float(np.sqrt(max(L ** 2 - (zt - zh) ** 2, 0.0))))
+
+    def ends3(st: str, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        zh, zt, plan = shapes[st]
+        return (np.array([q[0], q[1], zh]),
+                np.array([q[0] + plan * np.cos(q[2]), q[1] + plan * np.sin(q[2]), zt]))
+
+    def res(st: str, q: np.ndarray) -> np.ndarray:
+        h3, t3 = ends3(st, q)
+        out = []
+        for (cam, uvh), (_, uvt) in zip(ends["head"], ends["tip"]):
+            pr, ok = cam.project(np.stack([h3, t3]))
+            out += [pr[0, 0] - uvh[0], pr[0, 1] - uvh[1], pr[1, 0] - uvt[0], pr[1, 1] - uvt[1]] if ok.all() else [50.0] * 4
+        return np.asarray(out, float)
+
+    fits = {}
+    for st, (zh, zt, plan) in shapes.items():
+        best = None
+        for yaw0 in ([0.0] if st == "standing" else np.arange(8) * np.pi / 4):
+            q = np.array([centre[0] - BOLT_CENTRE_FRAC * plan * np.cos(yaw0), centre[1] - BOLT_CENTRE_FRAC * plan * np.sin(yaw0), yaw0])
+            nfree = 2 if st == "standing" else 3
+            for _ in range(8):
+                r = res(st, q)
+                J = np.stack([(res(st, q + d) - r) / 1e-4 for d in (np.eye(3) * 1e-4)[:nfree]], axis=1)
+                try:
+                    step = np.linalg.lstsq(J, -r, rcond=None)[0]
+                except np.linalg.LinAlgError:
+                    break
+                if not np.all(np.isfinite(step)) or np.linalg.norm(step[:2]) > 0.2:
+                    break
+                q[:nfree] += step
+                if np.linalg.norm(step) < 1e-5:
+                    break
+            rms = float(np.sqrt(np.mean(res(st, q) ** 2)))
+            if best is None or rms < best[0]:
+                best = (rms, q.copy())
+        fits[st] = best
+    order = sorted(fits, key=lambda k: fits[k][0])
+    state, (rms, q) = order[0], fits[order[0]]
+    one = len(ends["head"]) == 1  # a single view: ask for a clearer win
+    if rms > (0.3 if one else 0.5) * px or (len(order) > 1 and fits[order[1]][0] < (2.5 if one else 1.5) * rms + (1.0 if one else 0.5)):
+        return None  # no pose explains the ends, or two poses explain them about equally well
+    head, tip = ends3(state, q)
+    if np.linalg.norm(head[:2] - centre[:2]) > 1.2 * L + 0.03:
+        return None
+    full = BOLT_HEAD_H[cls] + BOLT_DIMS[cls][0]
+    if state == "standing":  # head down: the centre is half the bolt above the table, over the head
+        c, axis = np.array([head[0], head[1], 0.5 * full]), np.array([0.0, 0.0, -1.0])
+    else:
+        c, axis = head + BOLT_CENTRE_FRAC * (tip - head), head - tip
+        if state == "lying":
+            c[2] = PART_CENTRE_Z.get(cls, {}).get("lying", c[2])
+            axis = np.array([axis[0], axis[1], 0.0])
+        elif "leaning" in PART_CENTRE_Z.get(cls, {}):
+            c[2] = PART_CENTRE_Z[cls]["leaning"]
+    n = float(np.linalg.norm(axis))
+    if n < 1e-9:
+        return None
+    return {"state": state, "head": head, "tip": tip, "axis": axis / n, "centre": c, "rms": rms}
+
+
 def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current: str, mode: str = "safe",
                    fit_m: float = 0.011, side_px: float = 12.0, reach_px: float = 150.0) -> tuple[str, tuple, tuple] | None:
     """A bolt's kit id from its MEASURED length, when the measurement contradicts the network's class.
@@ -252,11 +396,14 @@ def bolt_by_length(centre_uv, dets: dict[str, list[tuple]], cams: dict, current:
 def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_px: float = 12.0,
            min_votes: float = 0.5, merge_m: float = 0.03, virtual: bool = True, dup_m: float = 0.025,
            real: bool = False, metric: bool | str = False, info: dict | None = None,
-           two_view: bool | None = None) -> dict[str, list[tuple]]:
+           two_view: bool | None = None, far_pose: bool | None = None) -> dict[str, list[tuple]]:
     import os
 
     if two_view is None:  # side-only parts placed from BOTH side cameras (fit_views); RC_NET_TWOVIEW=0 turns it off
         two_view = os.environ.get("RC_NET_TWOVIEW", "1") not in ("0", "off")
+    if far_pose is None:  # a side-only bolt's state and axis from its head and tip in the side views (far_bolt_pose)
+        far_pose = os.environ.get("RC_NET_FARPOSE", "1") not in ("0", "off")
+    far_pose = bool(far_pose and two_view)
     cams = cameras(dets, joint_pos, real)
     if info is not None:
         info["wrist_cam"] = cams["wrist"]  # finish() re-cuts keypoint rays with it
@@ -342,6 +489,21 @@ def refine(dets: dict[str, list[tuple]], joint_pos, spot_px: float = 8.0, side_p
                                 cands.append((rms, fit))
                     if cands:
                         best = (best[0], best[1], min(cands, key=lambda c: c[0])[1], best[3])
+                    pose = None
+                    if far_pose and CENTRE[best[1]].startswith("bolt"):
+                        try:
+                            pose = far_bolt_pose(CENTRE[best[1]], best[2], [view, *other], cams, dets)
+                        except Exception:  # noqa: BLE001 - never lose the part over its pose
+                            pose = None
+                        if pose is None or np.linalg.norm(pose["centre"][:2] - best[2][:2]) > 0.05:
+                            pose = None
+                        else:  # xy stays the two-view fit of the CENTRE keypoint (held-out: the pose fit's own centre is
+                            # worse for lying bolts, 24 -> 34% more than 10 mm off); the pose gives state, axis, height
+                            pose["centre"] = np.array([best[2][0], best[2][1], pose["centre"][2]])
+                            best = (best[0], best[1], pose["centre"], best[3])
+                    if info is not None and pose is not None:
+                        info.setdefault("side_pose", []).append(
+                            {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in pose.items()})
                 if any(np.linalg.norm(best[2][:2] - p[:2]) < merge_m for p in placed):
                     continue
                 uv, _ = cams["wrist"].project(best[2][None])
@@ -553,11 +715,19 @@ def finish(scene, info: dict | None, low_conf: float = 0.5, near_m: float = 0.01
     cam = (info or {}).get("wrist_cam")
     if standing is None:
         standing = os.environ.get("RC_NET_STANDING", "1") not in ("0", "off")
+    poses = (info or {}).get("side_pose", [])
     for p in scene.parts:
         xy = np.asarray(p.pos[:2], float)
         p.guess = bool(p.conf < low_conf or any(np.linalg.norm(xy - s[:2]) <= near_m for s in side_only))
         if standing and cam is not None and p.kit_id.startswith("bolt"):
             standing_or_leaning(p, cam)
+        if p.guess and p.kit_id.startswith("bolt") and poses:  # a far bolt: state and axis from its ends (far_bolt_pose)
+            near = min(poses, key=lambda q: np.linalg.norm(xy - np.asarray(q["centre"][:2])))
+            if np.linalg.norm(xy - np.asarray(near["centre"][:2])) <= 2.0 * near_m:
+                p.state, p.axis = near["state"], [float(v) for v in near["axis"]]
+                p.pos = [float(v) for v in near["centre"]]
+                p.keypoints = {**(p.keypoints or {}), "head": list(near["head"]), "tip": list(near["tip"]),
+                               "centre": list(near["centre"])}
     return scene
 
 
@@ -719,8 +889,10 @@ def look(estimator, image: np.ndarray, joint_pos, hint_xy=None, kit_id: str | No
                 flat_axis = (a / n).tolist() if n > 1e-9 else None
             for st in by_state:
                 axis_by_state[st] = [0.0, 0.0, 1.0] if st == "flat" else (flat_axis or [0.0, 0.0, 0.0])
+        # conf = the network's peak score. (parts_from_wrist halves it when no side view confirms the part, and a
+        # look has only the wrist view: until 9b0e424 every look came back at conf <= 0.5, under callers' thresholds.)
         out.append({"kit_id": kit, "seen_as": p.kit_id, "pos": pos, "state": state, "pos_by_state": by_state,
-                    "conf": float(p.conf), "axis": axis_by_state.get(state, [0.0, 0.0, 0.0]),
+                    "conf": min(2.0 * float(p.conf), 1.0), "axis": axis_by_state.get(state, [0.0, 0.0, 0.0]),
                     "axis_by_state": axis_by_state, "dist": dist, "measured": measure_kit(kit, state, kp, cam)})
     out.sort(key=lambda r: (r["dist"], -r["conf"]))
     return out

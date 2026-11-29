@@ -516,10 +516,14 @@ def with_text_goals(scene, obs: dict[str, Any]):
     # as a close look has corrected them.
     scene.image_targets = image
     scene.reread_goals = lambda parts: read_goals(parts, image, instruction, tray_xy=tray[:2] if tray else None)
+    if not text and os.environ.get("RC_ORDER_VIEWS", "1") != "0":
+        scene.targets = _order_like_text(list(scene.targets or []), instruction, scene.parts)  # views' goals, text order
     if text:
         text = _which_part_from_image(text, scene.targets, instruction, scene.parts)
         text = _views_win_where(text, scene.targets, instruction, scene.parts)
         text = _keep_image_seats(text, scene.targets, instruction, scene.parts)
+        if os.environ.get("RC_ORDER_VIEWS", "1") != "0":  # a goal moved or added by the views: back in text order
+            text = _order_like_text(text, instruction, scene.parts, [t.get("kit_id") for t in scene.targets or []])
         _log(f"text goals {[(t['kit_id'], t['seat']) for t in text]} replace image targets "
              f"{[(t['kit_id'], t['seat']) for t in scene.targets]}")
         scene.targets = text
@@ -534,7 +538,10 @@ def read_goals(parts: list, image: list[dict], instruction: str, tray_xy=None) -
     if not text:
         return _seats_from_views(parts, image, instruction)
     text = _views_win_where(_which_part_from_image(text, image, instruction, parts), image, instruction, parts)
-    return _keep_image_seats(text, image, instruction, parts)
+    text = _keep_image_seats(text, image, instruction, parts)
+    if os.environ.get("RC_ORDER_VIEWS", "1") != "0":  # a goal moved or added by the views: back in text order
+        text = _order_like_text(text, instruction, parts, [t.get("kit_id") for t in image])
+    return text
 
 
 def _seats_from_views(parts: list, image: list[dict], instruction: str) -> list[dict]:
@@ -548,6 +555,7 @@ def _seats_from_views(parts: list, image: list[dict], instruction: str) -> list[
     named = {k for k in ("bolt", "nut", "washer") if re.search(rf"\b{k}s?\b", instruction.lower())}
     kind = lambda k: str(k).split("_")[0]  # noqa: E731
     out = [dict(t) for t in image]
+    detected = [p.kit_id for p in parts]
     taken = {str(t.get("kit_id")) for t in out if any(str(p.kit_id) == str(t.get("kit_id")) for p in parts)}
     for t in out:
         kit = str(t.get("kit_id"))
@@ -570,7 +578,8 @@ def _seats_from_views(parts: list, image: list[dict], instruction: str) -> list[
                      f"{p.kit_id}")
             t.update(kit_id=p.kit_id, part_index=free[0], source="views seat")
             taken.add(str(p.kit_id))
-    return out
+    # (the classes as detected too: a part relabelled above may have been the second of "the two nuts")
+    return _order_like_text(out, instruction, parts, [*(t.get("kit_id") for t in image), *detected])
 
 
 # The instruction names the seat itself ("the M30 pocket", "the largest hole", "the middle hex pocket"): the
@@ -637,6 +646,29 @@ def _views_win_where(text: list[dict], image: list[dict], instruction: str, part
                     o["on"] = v["kit_id"]
         t["seat"] = v["seat"]
         t["where"] = "goal views"  # source stays "text": the engine twin re-parses when no goal says "text"
+    # A washer laid over a hole of its own: "the hole sized for the larger bolt" takes its size from ANOTHER part,
+    # and that reference read one size off sends the washer to the wrong hole (h_separate_holes: the M24 reference
+    # bolt read as M30, washer -> bore_m30 while the goal views showed it over bore_m24). Same rule as above: the
+    # views win on WHERE when exactly one bore shows a washer that no other washer goal takes. Not for a washer a
+    # bolt goes through (that pair moves with the bolt, above) and not for one placed on a bolt (seat "").
+    for t in out:
+        seat = str(t.get("seat") or "")
+        if kind(t.get("kit_id")) != "washer" or t.get("on") or not seat.startswith("bore_"):
+            continue
+        if any(o is not t and str(o.get("seat")) == seat for o in out):
+            continue  # a bolt goes through it here: the bolt's evidence decides
+        shown = [i for i in image if float(i.get("conf", 0)) >= 1.0 and kind(i.get("kit_id")) == "washer"
+                 and str(i.get("seat") or "").startswith("bore_")]
+        if any(v["seat"] == seat for v in shown):
+            continue
+        taken = {str(o.get("seat")) for o in out if o is not t and kind(o.get("kit_id")) == "washer"}
+        cands = [v for v in shown if v["seat"] not in taken and v["seat"] not in used]
+        if len(cands) != 1:
+            continue
+        used.add(cands[0]["seat"])
+        _log(f"goal views win on where: {t['kit_id']} -> {seat} becomes -> {cands[0]['seat']} (the hole was "
+             f"named by another part's size, likely read one off)")
+        t["seat"], t["where"] = cands[0]["seat"], "goal views"
     return out
 
 
@@ -694,11 +726,107 @@ def _keep_image_seats(text: list[dict], image: list[dict], instruction: str = ""
             # medium bolt", "the other nut" left unresolved): Shohjahon's DX scoreboard, 12 hidden-like reps lost when
             # 50685c1 blocked all adds. Kinds the instruction never names are never added (R1-Lnet's 43/80 extras
             # were empty seats read as the part that fits them). RC_IMAGE_ADD_GOALS=0 blocks every add, =1 allows all.
-            _log(f"goal views add {kit} -> {seat}, which the text missed")
-            out.append({"kit_id": kit, "seat": seat, "conf": float(i.get("conf", 1.0)), "source": "image"})
+            at = _place_in_text_order(out, kit, instruction, parts)
+            _log(f"goal views add {kit} -> {seat}, which the text missed (goal {at + 1} of {len(out) + 1})")
+            out.insert(at, {"kit_id": kit, "seat": seat, "conf": float(i.get("conf", 1.0)), "source": "image"})
         else:
             _log(f"goal views suggest {kit} -> {seat}, which the text does not name: not added")
     return out
+
+
+_GOAL_KITS = ("bolt_m16x50", "bolt_m24x70", "bolt_m30x100", "nut_m24", "nut_m30", "nut_m36", "washer_m33")  # as classical.py
+
+
+def _order_like_text(targets: list[dict], instruction: str, parts=None, shown=()) -> list[dict]:
+    """Goals taken from the goal views alone (the text resolved nothing: a named part was not detected) come in
+    the views' own order, and an ordered task counts a goal only after the ones the instruction names before
+    it. The instruction's order is read by parsing it on the detected parts plus a stand-in part for every
+    class the views show (`shown`, and the targets' own) that no part has: "the larger bolt" needs both bolts to
+    resolve. When that still reads fewer goals than there are targets (a part neither detected nor shown: "the
+    nut that is neither the largest nor the smallest" with the M36 nut unseen), once more with a stand-in for
+    every goal-kit class of the kinds the instruction names. A target takes the place of the parsed goal with
+    its class and seat, else its seat (the tray too, when one parsed goal goes there: a washer read as a nut,
+    sent to the tray by the views), else its class; targets the text does not name follow as they were."""
+    if len(targets or []) < 2 or not instruction or os.environ.get("RC_ORDER_VIEWS", "1") == "0":
+        return targets
+    try:
+        import re
+        from types import SimpleNamespace
+
+        stand_ins = [SimpleNamespace(kit_id=p.kit_id, pos=list(p.pos)) for p in parts or []]
+        have = {str(p.kit_id) for p in stand_ins}
+
+        def add(kits) -> None:
+            for kit in kits:
+                if kit and str(kit) not in have:
+                    have.add(str(kit))
+                    stand_ins.append(SimpleNamespace(kit_id=kit, pos=[0.7, -0.2 + 0.05 * len(stand_ins), 0.0]))
+
+        seats = [str(t.get("seat") or "") for t in targets]
+
+        def fits(goals: list) -> bool:
+            """At least two goals, each into a seat the targets have: a reading that sends a part anywhere else
+            is of other parts than these (a stand-in M24 nut became "the narrower nut", and M30 / M36 swapped)."""
+            return len(goals) >= 2 and all(g["seat"] in seats for g in goals)
+
+        add([*shown, *(t.get("kit_id") for t in targets)])
+        parsed = text_targets(stand_ins, instruction)
+        if not fits(parsed) or len(parsed) < len(targets):
+            named = {k for k in ("bolt", "nut", "washer") if re.search(rf"\b{k}s?\b", instruction.lower())}
+            add([k for k in _GOAL_KITS if k.split("_")[0] in named])
+            again = text_targets(stand_ins, instruction)
+            if fits(again) and (not fits(parsed) or len(again) > len(parsed)):
+                parsed = again
+        if not fits(parsed):
+            return targets
+        trays = sum(1 for g in parsed if g["seat"] == "tray")
+
+        def place(t: dict) -> int:
+            kit, seat = t.get("kit_id"), str(t.get("seat") or "")
+            tests = (lambda g: g["kit_id"] == kit and g["seat"] == seat,
+                     lambda g: bool(seat) and (seat != "tray" or trays == 1) and g["seat"] == seat,
+                     lambda g: g["kit_id"] == kit)
+            for test in tests:
+                at = next((k for k, g in enumerate(parsed) if test(g)), None)
+                if at is not None:
+                    return at
+            return len(parsed)
+
+        order = sorted(range(len(targets)), key=lambda k: (place(targets[k]), k))
+        if order != list(range(len(targets))):
+            _log(f"goal views' goals put in the instruction's order: "
+                 f"{[(targets[k].get('kit_id'), targets[k].get('seat')) for k in order]}")
+        return [targets[k] for k in order]
+    except Exception as exc:  # never lose the goals over their order
+        _log(f"instruction order not read for the goal views' goals ({exc!r})")
+        return targets
+
+
+def _place_in_text_order(goals: list[dict], kit: str, instruction: str, parts) -> int:
+    """Where a goal the views add belongs among the text goals, so that the instruction's order is kept (an
+    ordered task counts a goal only after the ones named before it; appended last, "first the bolt, then the
+    nut" with the bolt goal missed by the text was done nut first). The instruction is parsed once more with a
+    stand-in part of the added class: the place its goal takes among the goals already read is the answer.
+    The end of the list when the parser still does not resolve it, as before."""
+    if parts is None or not goals or not instruction or os.environ.get("RC_ORDER_VIEWS", "1") == "0":
+        return len(goals)
+    try:
+        from types import SimpleNamespace
+
+        stand_in = SimpleNamespace(kit_id=kit, pos=[0.7, -0.2, 0.0])
+        again = text_targets(list(parts) + [stand_in], instruction)
+        mine = next((k for k, t in enumerate(again) if t.get("part_index") == len(parts)), None)
+        if mine is None:
+            return len(goals)
+        before = {t.get("part_index") for t in again[:mine]}
+        at = 0
+        for k, g in enumerate(goals):  # after the last goal already read that the instruction names before it
+            if g.get("part_index") is not None and g.get("part_index") in before:
+                at = k + 1
+        return at
+    except Exception as exc:  # the order of an added goal must never cost the goals themselves
+        _log(f"order of the added goal not read ({exc!r}); added last")
+        return len(goals)
 
 
 def _text_short_of(goals: list[dict], kit: str, instruction: str) -> bool:

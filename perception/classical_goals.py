@@ -146,11 +146,48 @@ def default_rank(t: dict) -> tuple:
     return (4, t["kit_id"])
 
 
+def text_sequence(targets: list[dict], instruction: str) -> list[int] | None:
+    """Indices of `targets` in the order the instruction names their parts, from the team's instruction parser
+    (perception/goals_text.py: sizes, "the smaller bolt", "first ... then", "before", "after"). None if it
+    doesn't parse or names none of them."""
+    try:
+        from .goals_text import Part, goals_from_text
+
+        parts = []
+        for i, t in enumerate(targets):
+            m = re.match(r"(bolt|nut|washer)_m(\d+)", t["kit_id"])
+            if m:
+                parts.append(Part(str(i), m.group(1), int(m.group(2)), None))
+            b = re.match(r"(bolt)_m(\d+)", t.get("on") or "")
+            if b and not any(p.kind == "bolt" and p.size == int(b.group(2)) for p in parts):
+                parts.append(Part(f"base{i}", "bolt", int(b.group(2)), None))  # the bolt a washer goes on
+        seq = []
+        for g in goals_from_text(instruction, parts):
+            if g.part.isdigit() and int(g.part) not in seq:
+                seq.append(int(g.part))
+        return seq or None
+    except Exception:  # noqa: BLE001 - the order is a nicety, never a reason to lose the targets
+        return None
+
+
 def order_targets(targets: list[dict], instruction: str = "") -> list[dict]:
-    """Deterministic order; the instruction's order of part kinds when it states one (stable otherwise)."""
+    """Deterministic order: the order the instruction names the parts when it states an order (the text parser's
+    reading; else its order of part kinds), a fixed default otherwise."""
     out = sorted(targets, key=default_rank)
     seq = instruction_order(instruction)
-    if seq:
+    named = text_sequence(out, instruction) if seq else None
+    if named:
+        rank_of = {i: r for r, i in enumerate(named)}
+        idx = sorted(range(len(out)), key=lambda i: (rank_of.get(i, len(named)), i))
+        out = [out[i] for i in idx]
+        # a washer over a hole still goes before the bolt through it
+        for t in list(out):
+            if t["kit_id"].startswith("bolt") and t.get("on", "").startswith("washer"):
+                w = next((o for o in out if o.get("over") and o["seat"] == t["seat"]), None)
+                if w is not None and out.index(w) > out.index(t):
+                    out.remove(w)
+                    out.insert(out.index(t), w)
+    elif seq:
         def rank(t):
             kind = t["kit_id"].split("_")[0]
             r = seq.index(kind) if kind in seq else len(seq)
@@ -314,11 +351,24 @@ def instruction_kind_counts(instruction: str) -> dict[str, int]:
     return out
 
 
-def moved_parts(parts: list[dict], goal_xy: list[np.ndarray], max_dist: float = 0.025) -> list[int]:
+def moved_parts(parts: list[dict], goal_xy: list[np.ndarray], max_dist: float = 0.025,
+                goal_by_view: dict[str, list] | None = None, outlier_ll: float = -15.0) -> list[int]:
     """Indices of the start parts no longer at their start place in the goal views: the goal parts.
-    (Clutter and decoys stay put.)"""
-    return [i for i, p in enumerate(parts)
-            if not any(float(np.linalg.norm(np.asarray(p["xy"]) - g)) < max_dist for g in goal_xy)]
+    (Clutter and decoys stay put.) A part stayed when a goal blob lies at its start position, or when a camera
+    that saw it at the start still sees a blob at the same place on the table in its goal image (the fused
+    position of a part can be a few cm off when one view's blob is merged or cut; the same camera seeing the
+    same blob is not). Views whose blob fits no kit class (a merged blob, a sun stripe) don't count."""
+    def stayed(p: dict) -> bool:
+        if any(float(np.linalg.norm(np.asarray(p["xy"]) - g)) < max_dist for g in goal_xy):
+            return True
+        for v, f in (p.get("views") or {}).items():
+            if "xy" not in f or max(f.get("ll", {"": -1e9}).values()) < outlier_ll:
+                continue
+            if any(float(np.linalg.norm(np.asarray(f["xy"]) - g)) < max_dist for g in (goal_by_view or {}).get(v, [])):
+                return True
+        return False
+
+    return [i for i, p in enumerate(parts) if not stayed(p)]
 
 
 def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], bonus: dict[str, float] | None = None,
@@ -375,7 +425,13 @@ def read_tray(items_by_view: dict[str, list[dict]], pool: list[dict], bonus: dic
     pick: dict[int, str] = {}
     which: dict[int, int] = {}
     if pool:
-        cost = np.array([[-joint(m, p)[1] for p in pool] for m in merged])
+        # WHICH moved part is this tray blob: how well the blob fits each part's own best class (not how sure
+        # the part is of itself, which would hand the tray to the clearest part whatever lies in it).
+        def own(p_):
+            return max(allowed, key=lambda c: p_["ll"].get(c, -1e3) + bonus.get(c, 0.0))
+
+        cost = np.array([[-(max(m["ll"].get(own(p_), -1e3), -100.0) - (0.0 if own(p_) in m["cands"] else 20.0))
+                          for p_ in pool] for m in merged])
         rows, cols = linear_sum_assignment(cost)
         which = {int(i): int(j) for i, j in zip(rows, cols)}
         for i in sorted(which, key=lambda i: cost[i, which[i]]):  # surest pair first; classes used once

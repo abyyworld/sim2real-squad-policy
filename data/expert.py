@@ -1270,6 +1270,12 @@ class Expert:
             tip = self.scene.bolt_points(goal.on)["tip"]
             tpos = np.array([tpos[0], tpos[1], tpos[2]])
             dz = [float(tip[2]) + 0.010 + half - float(tpos[2])]
+            bolt = self.scene.part_spec(goal.on)
+            bearing_width = 0.5 * (bolt.across_flats - part.hole)
+            if 0 < bearing_width < part.thickness:
+                # A narrow bearing face gives a falling washer little support at impact.
+                # Lower it over the shank and open near the head when that pose is reachable.
+                dz.insert(0, 2 * part.thickness)
         else:
             seat = self.scene.seat(goal.seat)
             if seat.kind == "hex_pocket":  # nut bottom 4 mm over the top face, flats lined up: it drops in

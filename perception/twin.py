@@ -503,6 +503,10 @@ class _Feed:
 LOOK, SURVEY, RESCAN, VERIFY, SEARCH = "LOOK", "SURVEY", "RESCAN", "VERIFY", "SEARCH"
 
 
+_ORDER_WORDS = re.compile(r"\b(first|firstly|then|before|after|afterwards?|finally|next|once|last|lastly|"
+                          r"followed by|start with|begin with|only when|only after)\b", re.I)
+
+
 class TwinPlanner:
     """Expert on the twin, closed loop: each chunk starts from the newest measured joints and gripper."""
 
@@ -551,6 +555,9 @@ class TwinPlanner:
         self._reclass: tuple | None = None  # (name, kit id, measurement): the pre-grasp look read another size
         self._cut = False  # the last survey look had the part's blob cut by the image border
         self._resuming = False  # `_resume` is taking the scene of its rescan, whatever is left to do
+        # the instruction gives an order (first / then / before / after ...): each goal is finished before the next
+        self.ordered = bool(_ORDER_WORDS.search(self.instruction))
+        self._pressed: set[str] = set()
         # the goals as the start view gave them (class, seat), for a resume: later views only say where parts are
         self._targets0 = [{k: v for k, v in t.items() if k not in ("part_index", "on_index")} for t in est.targets or []]
         # how many goals of each kind the first reading had (also those with no part to give them to)
@@ -700,6 +707,17 @@ class TwinPlanner:
                     yield a
                 self.done_goals.append(what)
                 self._placed.add(goal.part)
+                if self.ordered and todo and not strict and self._is_pocket_nut(goal) \
+                        and os.environ.get("RC_TWIN_VERIFY", "1") != "0":
+                    # The instruction gives an order: the judge counts a goal only if the ones named before it
+                    # were met first, for good. A nut jammed a few mm high is not met; pressed down only after
+                    # the next part is in, it is "goal 2 before goal 1" and the episode cannot succeed any more.
+                    # So it goes down now (the press `_redo_unfinished` would do at the end).
+                    try:
+                        yield from self._press_nut(goal)
+                        self._pressed.add(goal.part)
+                    except Exception as exc:
+                        _log(f"press {goal.part} before the next goal: {exc!r}")
             except Exception as exc:
                 tries[goal] = tries.get(goal, 0) + 1
                 again = tries[goal] < 2
@@ -767,6 +785,8 @@ class TwinPlanner:
             _log(f"verify {round_ + 1}: the episode is still running after the plan; pocket nuts {[g.part for g in nuts]}")
             if round_ == 0 and nuts:
                 for g in nuts:
+                    if g.part in self._pressed:
+                        continue  # pressed right after it was placed (an ordered instruction)
                     try:
                         yield from self._press_nut(g)
                     except Exception as exc:
@@ -834,6 +854,10 @@ class TwinPlanner:
                     for sz in (-1, 1):
                         reach = max(reach, float(R[:, 2] @ (c + Rg @ (h * [sx, sy, sz]) - palm)))
         return reach if reach > 0.03 else 0.095
+
+    def _is_pocket_nut(self, goal) -> bool:
+        return bool(goal.seat) and goal.part in self.scene._parts and goal.seat in self.scene.seats \
+            and self.scene.seats[goal.seat].kind == "hex_pocket" and self.scene.part_spec(goal.part).shape == "nut"
 
     def _press_nut(self, goal):
         """Fingers part-open over the nut's face, straight down until the pads are 1 mm over where the top of a
