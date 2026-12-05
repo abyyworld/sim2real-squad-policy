@@ -11,7 +11,8 @@ a learned end-to-end policy, we built a model-based pipeline: perception
 estimates the parts and the fixture from the three cameras, the estimate is
 loaded into a MuJoCo twin of the cell, and scripted expert motions are planned
 and checked on that twin before they are sent. **The final official score was
-94.47, up from 17.66 for an earlier submission.** Peak contact force went
+94.47, up from 17.66 for an earlier submission** (see [Results](#results) for
+what that score does and does not measure). Peak contact force went
 from 663 N to under the 150 N limit. A SmolVLA policy we trained in parallel
 scored 0 and was dropped.
 
@@ -30,9 +31,10 @@ sim-to-real transfer (the team name notwithstanding).
 - **Contract:** the policy is a Python class served over HTTP by the organisers'
   SDK (`rc_sdk/`, contract v0, observation schema v3). The entry point is
   `policy.sim2real:Sim2RealPolicy` (see `manifest.json`).
-- **Scoring** (`rc_twin_engine/score.py`): a completed episode scores at least
-  70 points, plus up to 5 for placement quality and a speed bonus of 10 points
-  per halving of the steps used; an incomplete one scores below 15. The contest
+- **Scoring** (`rc_twin_engine/score.py`): a completed episode scores
+  `70 + Q * (5 + B)`, where `Q` in [0, 1] is the placement quality and `B` is a
+  speed bonus of 10 points for every halving of the control steps used against
+  the step budget; an incomplete episode scores below 15. The contest
   total is `(p1 + p2 + 1.5 * (h1 + h2 + h3 + h4)) / 8` over two public and four
   hidden tasks. Safety limits (TCP force 150 N, momentum, power) are measured
   but are not part of the score.
@@ -87,6 +89,22 @@ These are the organisers' official scores. They were run on the organisers'
 servers, including four hidden tasks, and the score logs are not in this
 repository. No rank is stated here because it has not been confirmed with the
 organisers.
+
+The hidden tasks carry 6 of the 8 weight units in the contest total. The build
+on `main`, like the later ones below, could hand those tasks to the organisers'
+reference VLM policy instead of this pipeline (see `policy/hybrid.py` under
+"Whose code is what"), and this repository does not record whether that switch
+was on for the final run. Until that is confirmed, read 94.47 as the team's submission score, not as a
+measurement of the pipeline described above on the hidden tasks.
+
+**Which build is on `main`.** `main` holds the build from 09:36 on 29 Nov. The
+team kept submitting until 12:46 that day, and those later builds are on the
+branches `r2` to `r22`. They package several tuned variants of this same
+pipeline (folders `tree_*`, which differ mostly in `data/motion.py`) behind a
+router, `bank/router.py`, that picks a variant and a set of environment flags
+for each task id, including the four anonymised hidden-task ids, from
+`bank/routes.json`. This repository does not record which build produced the
+official 94.47.
 
 **Local check (this repository, public tasks only).** To show that the package
 runs and to check the force limit with committed evidence, the two public tasks
@@ -169,7 +187,8 @@ used.
 - **Room backdrops are missing from the bundled engine copy**, so local runs
   print a warning and render a plain backdrop. The task physics is unaffected.
 - **Commit history** was written during a 24-hour event: many commits are
-  automated build snapshots.
+  automated build snapshots, and the last submissions of the event are on the
+  `r2` to `r22` branches rather than on `main` (see Results).
 
 ## Licence
 
