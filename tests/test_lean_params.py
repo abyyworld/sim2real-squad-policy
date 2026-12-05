@@ -32,7 +32,7 @@ def test_one_log_line_names_the_motion() -> None:
     with contextlib.redirect_stdout(buf):
         for _ in range(3):
             motion._announce(motion.lean_banner(lean, p))
-    assert buf.getvalue().splitlines() == ['[sim2real] motion: lean (joint_speed 0.046, slow zone 0.05 m, transfer height 0.34 m; fingers open on the way, settle ends on a stalled lag)']
+    assert buf.getvalue().splitlines() == ['[sim2real] motion: lean (joint_speed 0.046, slow zone 0.05 m, transfer height 0.34 m; fingers open on the way, tray fast (release 0.04 m, open 4 steps), settle ends on a stalled lag)']
 if __name__ == '__main__':
     test_defaults_are_the_judged_candidate()
     test_env_override_without_commas()

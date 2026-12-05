@@ -4,8 +4,11 @@ import io
 import json
 import os
 from types import SimpleNamespace as P
+import pytest
 from submission.policy import sources
 SETS = [os.path.join(os.path.dirname(__file__), '..', '..', 'eval', 'random_tasks', d) for d in ('v1', 'v2_ranking')]
+# The randomised task packs these tests read live in the team's working repository, not here.
+pytestmark = pytest.mark.skipif(not any((glob.glob(os.path.join(d, '*.json')) for d in SETS)), reason='needs eval/random_tasks task packs, which are not in this repository')
 
 def _ordered_packs():
     for d in SETS:

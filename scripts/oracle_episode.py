@@ -8,6 +8,15 @@ SUB = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SUB))
 sys.path.insert(0, str(SUB / 'rc_sdk'))
 os.environ.setdefault('RC_MODE', 'oracle')
+try:
+    import rc_engine
+except ImportError:
+    # The organisers' engine ships here as rc_twin_engine; let rc_engine.* imports resolve to it.
+    import importlib
+    import rc_twin_engine as rc_engine
+    sys.modules['rc_engine'] = rc_engine
+    for _sub in ('schema', 'tasks', 'tasks.tabletop', 'tasks.variation'):
+        sys.modules['rc_engine.' + _sub] = importlib.import_module('rc_twin_engine.' + _sub)
 from rc_engine.schema import encode_obs, parse_action
 from rc_engine.tasks.tabletop import TabletopEnv
 from policy.sim2real import Sim2RealPolicy
@@ -60,7 +69,10 @@ def main() -> None:
                     break
                 obs = encode_obs(env.spec, env.step_count, res.obs, 90)
             stop = getattr(env, 'protective_stop', None)
-            print(f'{task} seed {seed}: success {res.success} steps {env.step_count} score {res.score:.2f} calls {calls} mean act {1000.0 * act_s / calls:.0f} ms (total {act_s:.1f} s) protective_stop {stop}', flush=True)
+            peaks = getattr(env, 'safety_peaks', {}) or {}
+            force = peaks.get('tcp_force_n')
+            force_s = f'{force:.1f} N' if force is not None else 'n/a'
+            print(f'{task} seed {seed}: success {res.success} steps {env.step_count} score {res.score:.2f} peak TCP force {force_s} calls {calls} mean act {1000.0 * act_s / calls:.0f} ms (total {act_s:.1f} s) protective_stop {stop}', flush=True)
 if __name__ == '__main__':
     main()
     sys.stdout.flush()

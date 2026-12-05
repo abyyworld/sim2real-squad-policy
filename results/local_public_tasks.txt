@@ -1,0 +1,10 @@
+# Local check of the policy on the two public tasks, run 5 Dec 2026 on an Apple M4 Mac (CPU).
+# Not the official evaluation: no hidden tasks, classical detector only (empty weights folder),
+# bundled engine copy in rc_twin_engine/ without its room backdrops. One seed per task.
+#
+# RC_MODE=estimate RC_WEIGHTS_DIR=<empty folder> python scripts/oracle_episode.py --task bolt_to_tray --seeds 0
+# RC_MODE=estimate RC_WEIGHTS_DIR=<empty folder> python scripts/oracle_episode.py --task bolt_and_nut_to_fixture --seeds 0
+#
+# Episode result lines, verbatim:
+bolt_to_tray seed 0: success True steps 226 score 99.09 peak TCP force 89.8 N calls 31 mean act 30 ms (total 0.9 s) protective_stop None
+bolt_and_nut_to_fixture seed 0: success True steps 429 score 80.36 peak TCP force 5.7 N calls 42 mean act 21 ms (total 0.9 s) protective_stop None
